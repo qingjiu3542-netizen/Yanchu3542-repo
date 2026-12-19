@@ -3,21 +3,63 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Yanchu</title>
+    <title>Yanchu 的个人源</title>
     <style>
-        body { font-family: -apple-system, sans-serif; text-align: center; padding: 50px 20px; background-color: #f4f4f9; }
-        .card { background: white; padding: 30px; border-radius: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); max-width: 400px; margin: 0 auto; }
-        h1 { color: #333; font-size: 24px; }
-        p { color: #666; font-size: 16px; line-height: 1.5; }
-        .btn { display: inline-block; margin-top: 20px; padding: 10px 20px; background: #007aff; color: white; text-decoration: none; border-radius: 8px; font-weight: bold; }
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif; 
+            background: radial-gradient(circle at top, #2c3e50, #000000); 
+            color: #fff; 
+            display: flex; 
+            justify-content: center; 
+            align-items: center; 
+            height: 100vh; 
+            margin: 0; 
+        }
+        .card { 
+            background: rgba(255, 255, 255, 0.1); 
+            backdrop-filter: blur(15px); 
+            -webkit-backdrop-filter: blur(15px);
+            padding: 40px 30px; 
+            border-radius: 20px; 
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5); 
+            text-align: center; 
+            max-width: 320px; 
+            width: 85%;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .avatar {
+            width: 80px;
+            height: 80px;
+            border-radius: 20px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            margin-bottom: 20px;
+        }
+        h1 { font-size: 24px; margin: 0 0 10px 0; font-weight: 600; }
+        p { color: #a0aec0; font-size: 15px; line-height: 1.6; margin-bottom: 30px; }
+        .btn { 
+            display: block; 
+            padding: 15px; 
+            background: #007aff; 
+            color: white; 
+            text-decoration: none; 
+            border-radius: 12px; 
+            font-size: 16px; 
+            font-weight: bold; 
+            transition: transform 0.2s, background 0.2s;
+        }
+        .btn:active { 
+            transform: scale(0.95); 
+            background: #0056b3; 
+        }
     </style>
 </head>
 <body>
 
     <div class="card">
+        <img src="CydiaIcon.png" alt="Logo" class="avatar">
         <h1>Yanchu源</h1>
-        <p>欢迎来到我的越狱插件仓库。<br>请使用 Sileo 添加此源以获取最新插件。</p>
-        <a href="cydia://url/https://qingjiu3542-netizen.github.io/Yanchu3542-repo/" class="btn">点击一键添加源</a>
+        <p>欢迎来到我的越狱插件仓库。<br>点击下方按钮添加源以获取最新插件。</p>
+        <a href="cydia://url/https://qingjiu3542-netizen.github.io/Yanchu3542-repo/" class="btn">一键添加源</a>
     </div>
 
 </body>
