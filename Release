@@ -7,3 +7,6 @@ Architectures: iphoneos-arm64 iphoneos-arm64e
 Components: main
 Description: 个人插件源
 Icon: CydiaIcon.png
+SHA256:
+ eafc82a888fc06fda702a6e05647a1429d61ca3d9412c5c1cb092210bc4a06bb 1225 Packages
+ f8ca5f318f9f95612b3b155724b4ff83dbc913b0a55b396bab5968f4b75311a7 597 Packages.gz
