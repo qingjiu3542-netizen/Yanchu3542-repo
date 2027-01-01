@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.2.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.2) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -14,7 +14,7 @@
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 let enabled = true;
-let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null, moveHandler = null, resizeHandler = null, ballWin = null, ballBtn = null, ballHandler = null, lastBid = null;
+let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null, moveHandler = null, resizeHandler = null, ballWin = null, ballBtn = null, ballHandler = null, lastBid = null, kbWin = null;
 let openBid = null, openScene = null, keepAlive = null, opening = false;
 let frame = null;                     // [x, y, w, h] of the pane, in interface coordinates
 let drag = null;                      // {mode: "move"|"resize", sx, sy, f:[...]}
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.1 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.2 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -281,33 +281,36 @@ function hostLayers() {
   safe("host layers", () => {
     const layers = toArray(openScene.layerManager().layers());
     const subs = toArray(content.subviews());
-    if (layers.length && layers.length === subs.length) return;
-    log("FlankPane: scene layers:", layers.length, "hosted:", subs.length);
+    const kbSubs = kbWin ? toArray(kbWin.subviews()) : [];
+    if (layers.length && layers.length === subs.length + kbSubs.length) return;
+    log("FlankPane: scene layers:", layers.length, "hosted:", subs.length + kbSubs.length);
     for (const sub of subs) sub.removeFromSuperview();
+    for (const sub of kbSubs) sub.removeFromSuperview();
     const [sw, sh] = screenSize();
     const sceneH = frame ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
     for (const layer of layers) {
       const host = content._createHostViewForLayer_(layer);
-      if (host) { host.setFrame_([0, 0, sw, sceneH]); content.addSubview_(host); }
+      if (!host) continue;
+      const clsName = String(quiet(() => host.class()) || "");
+      log("FlankPane: layer host", clsName);
+      if (clsName.indexOf("Keyboard") >= 0 || clsName === "_UIExternalSceneLayerHostView") {
+        if (!kbWin) {
+          kbWin = cls("UIWindow").alloc().initWithWindowScene_(windowScene());
+          kbWin.setFrame_([0, 0, sw, sh]);
+          kbWin.setWindowLevel_(2000);
+          kbWin.setBackgroundColor_(color("clearColor"));
+        }
+        host.setFrame_([0, 0, sw, sh]);
+        kbWin.addSubview_(host);
+        kbWin.setHidden_(false);
+      } else {
+        host.setFrame_([0, 0, sw, sceneH]);
+        content.addSubview_(host);
+      }
     }
+    if (kbWin && toArray(kbWin.subviews()).length === 0) kbWin.setHidden_(true);
   });
 }
-hook("UIActivityIndicatorView", "startAnimating", (self, orig) => {
-  if (moveHandler && same(self, moveHandler)) { closePane(); return; }
-  if (ballHandler && same(self, ballHandler)) {
-    if (win && !win.isHidden()) closePane();
-    else if (lastBid) openPane(lastBid);
-    return;
-  }
-  orig();
-});
-hook("UIActivityIndicatorView", "setColor:", (self, orig, g) => {
-  if (moveHandler && same(self, moveHandler)) { safe("pan", () => onPan(g, "move")); return; }
-  if (resizeHandler && same(self, resizeHandler)) { safe("resize", () => onPan(g, "resize")); return; }
-  if (ballHandler && same(self, ballHandler)) { safe("ball pan", () => onBallPan(g)); return; }
-  orig(g);
-});
-
 let ballDrag = null;
 function onBallPan(g) {
   const state = Number(g.state()), t = g.translationInView_(ballWin);
@@ -348,6 +351,7 @@ function closePane() {
   if (openScene) setForeground(openScene, false);
   openBid = null; openScene = null; opening = false;
   if (content) { safe("remove content", () => content.removeFromSuperview()); content = null; }
+  if (kbWin) kbWin.setHidden_(true);
   if (win) win.setHidden_(true);
   log("FlankPane: closed");
 }
@@ -467,5 +471,5 @@ onSwitch(on => { enabled = !!on; if (!enabled) { closePane(); if (ballWin) ballW
   log("FlankPane:", enabled ? "on" : "off"); });
 after(1, () => { if (enabled && pref("ball") !== false) safe("show ball", showBall); });
 
-log("FlankPane 0.2.1 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.2 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
