@@ -1,0 +1,302 @@
+// FlankPane for jinsb (source tweak, v0.1.0) — floating app window on iOS 27, no jailbreak.
+// A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
+// one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
+// drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
+//
+// How it works, in jinsb terms: this script runs in SpringBoard. It launches the app suspended,
+// finds its FBScene, hosts the scene in a _UISceneLayerHostContainerView (the same core path
+// MilkyWay uses on iOS 27), scales it into a small UIWindow of our own, and keeps the scene
+// foreground with a timer plus an FBScene settings hook while the window is open.
+//
+// Not in v0.1 (they need other processes or a later pass): notification pull-down, camera
+// handoff (mediaserverd), Crane, keyboard helper in other apps, multi-window, sidebar.
+
+const TYPE = "com.yanchu.flankpane.openwindow";
+const BAR = 36;                       // title bar height
+let enabled = true;
+let win = null, panel = null, bar = null, title = null, content = null, grip = null;
+let openBid = null, openScene = null, keepAlive = null, opening = false;
+let frame = null;                     // [x, y, w, h] of the pane, in interface coordinates
+let drag = null;                      // {mode: "move"|"resize", sx, sy, f:[...]}
+
+function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
+const app = () => cls("UIApplication").sharedApplication();
+const color = name => cls("UIColor")[name]();
+
+function toArray(x) {
+  if (!x) return [];
+  if (Array.isArray(x)) return x.slice();
+  return safe("toArray", () => {
+    if (x.allObjects) { const a = x.allObjects(); if (Array.isArray(a)) return a.slice(); }
+    const n = Number(x.count()), out = [];
+    for (let i = 0; i < n; i++) out.push(x.objectAtIndex_(i));
+    return out;
+  }) || [];
+}
+function same(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return safe("isEqual", () => !!a.isEqual_(b)) === true || String(a) === String(b);
+}
+
+// ---- SpringBoard's window scene on the display in use (pattern from jinsb's own tweaks) ----
+function windowScene() {
+  const s = safe("windowSceneManager", () => app().windowSceneManager().activeDisplayWindowScene());
+  if (s) return s;
+  const all = toArray(safe("connectedScenes", () => app().connectedScenes())).filter(x => safe("isWindowScene", () => x.isKindOfClass_(cls("UIWindowScene"))));
+  return all.find(x => safe("activationState", () => x.activationState()) === 0) || all[0] || null;
+}
+function screenSize() {
+  const s = windowScene();
+  const b = s ? safe("screen bounds", () => s.screen().bounds()) : null;
+  if (b && b[2] > 0) return [b[2], b[3]];
+  return [Number(device.width) || 390, Number(device.height) || 844];
+}
+
+// ---- finding the app's FBScene ----
+function sceneManager() {
+  const mgr = safe("SBMainWorkspace", () => cls("SBMainWorkspace").sharedInstance().sceneManager());
+  if (mgr) return mgr;
+  return safe("FBSceneManager", () => cls("FBSceneManager").sharedInstance());
+}
+function findScene(bid) {
+  const mgr = sceneManager();
+  if (!mgr) { log("FlankPane: no scene manager"); return null; }
+  const scenes = toArray(safe("allScenes", () => mgr.allScenes()));
+  const ids = [];
+  for (const sc of scenes) {
+    const id = safe("scene identifier", () => sc.identifier());
+    if (id) ids.push(String(id));
+    if (id && String(id).indexOf(bid) >= 0) return sc;
+  }
+  log("FlankPane: scene for", bid, "not found; allScenes has", scenes.length, ids.slice(0, 8).join(", "));
+  return null;
+}
+function setForeground(scene, fg) {
+  if (!scene) return;
+  safe("setForeground", () => {
+    const settings = scene.settings().mutableCopy();
+    settings.setForeground_(!!fg);
+    scene.updateSettings_withTransitionContext_(settings, null);
+  });
+}
+
+// ---- the pane ----
+const Panel = (typeof newClass === "function") ? safe("newClass", () => newClass("FlankPanePanel", "UIView", {
+  "fp_pan:": ["v24@0:8@16", (self, orig, g) => safe("pan", () => onPan(g, "move"))],
+  "fp_resize:": ["v24@0:8@16", (self, orig, g) => safe("resize", () => onPan(g, "resize"))],
+  "fp_close:": ["v24@0:8@16", () => closePane()],
+})) : null;
+if (!Panel) log("FlankPane: newClass unavailable (script is running inside jinsb, not resident); drag/resize/close button disabled, use settings to close");
+
+function defaultFrame() {
+  const [sw, sh] = screenSize();
+  const pct = Math.min(95, Math.max(40, Number(pref("width")) || 72)) / 100;
+  const w = Math.round(sw * pct), h = Math.round(w * sh / sw) + BAR;
+  return [Math.round((sw - w) / 2), Math.round(sh * 0.16), w, Math.min(h, Math.round(sh * 0.82))];
+}
+function layout() {
+  if (!win || !frame) return;
+  const [x, y, w, h] = frame, [sw, sh] = screenSize();
+  win.setFrame_([x, y, w, h]);
+  panel.setFrame_([0, 0, w, h]);
+  bar.setFrame_([0, 0, w, BAR]);
+  title.setFrame_([12, 0, Math.max(40, w - 60), BAR]);
+  grip.setFrame_([w - 34, h - 34, 34, 34]);
+  if (content) {
+    // The scene renders at full-screen size; scale it down into the pane (MilkyWay's approach).
+    const cw = w, ch = h - BAR, k = Math.min(cw / sw, ch / sh);
+    content.setTransform_([1, 0, 0, 1, 0, 0]);
+    content.setBounds_([0, 0, sw, sh]);
+    content.setCenter_([cw / 2, BAR + ch / 2]);
+    content.setTransform_([k, 0, 0, k, 0, 0]);
+  }
+}
+function buildPane() {
+  const scene = windowScene();
+  if (!scene) { log("FlankPane: no window scene"); return false; }
+  win = cls("UIWindow").alloc().initWithWindowScene_(scene);
+  win.setWindowLevel_(950);                       // above Home Screen, below keyboard/status bar alerts
+  win.setBackgroundColor_(color("clearColor"));
+  win.setClipsToBounds_(true);
+  win.layer().setCornerRadius_(18);
+  panel = Panel ? Panel.alloc().initWithFrame_([0, 0, 300, 400])
+                : cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
+  panel.setBackgroundColor_(color("systemBackgroundColor"));
+  panel.setClipsToBounds_(true);
+  panel.layer().setCornerRadius_(18);
+  win.addSubview_(panel);
+
+  bar = cls("UIView").alloc().initWithFrame_([0, 0, 300, BAR]);
+  bar.setBackgroundColor_(color("secondarySystemBackgroundColor"));
+  panel.addSubview_(bar);
+  title = cls("UILabel").alloc().initWithFrame_([12, 0, 200, BAR]);
+  title.setFont_(cls("UIFont").boldSystemFontOfSize_(14));
+  title.setTextColor_(color("labelColor"));
+  bar.addSubview_(title);
+  const x = cls("UIButton").buttonWithType_(7);   // close button
+  x.setFrame_([300 - 42, 3, 30, 30]);
+  x.setAutoresizingMask_(1);                      // flexible left margin: stays at the right edge
+  if (Panel) x.addTarget_action_forControlEvents_(panel, "fp_close:", 64);
+  bar.addSubview_(x);
+
+  grip = cls("UIView").alloc().initWithFrame_([266, 366, 34, 34]);
+  grip.setBackgroundColor_(color("tertiarySystemFillColor"));
+  grip.layer().setCornerRadius_(10);
+  panel.addSubview_(grip);
+
+  if (Panel) {
+    const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(panel, "fp_pan:");
+    bar.addGestureRecognizer_(pan);
+    const rz = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(panel, "fp_resize:");
+    grip.addGestureRecognizer_(rz);
+  }
+  return true;
+}
+function onPan(g, mode) {
+  if (!frame) return;
+  const state = Number(g.state());                // 1 began, 2 changed, 3 ended, 4 cancelled
+  const t = g.translationInView_(win);
+  if (state === 1) { drag = { mode, f: frame.slice() }; return; }
+  if (!drag || drag.mode !== mode) return;
+  const [sw, sh] = screenSize(), f = drag.f;
+  if (mode === "move") {
+    frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
+             Math.min(Math.max(f[1] + t[1], 0), sh - BAR), f[2], f[3]];
+  } else {
+    const w = Math.min(Math.max(f[2] + t[0], 200), sw);
+    const h = Math.min(Math.max(f[3] + t[1], 240), sh);
+    frame = [f[0], f[1], Math.round(w), Math.round(h)];
+  }
+  layout();
+  if (state === 3 || state === 4) drag = null;
+}
+
+function closePane() {
+  if (keepAlive) { keepAlive(); keepAlive = null; }
+  if (openScene) setForeground(openScene, false);
+  openBid = null; openScene = null; opening = false;
+  if (content) { safe("remove content", () => content.removeFromSuperview()); content = null; }
+  if (win) win.setHidden_(true);
+  log("FlankPane: closed");
+}
+
+function openPane(bid) {
+  if (!enabled || !bid || opening) return;
+  if (openBid === bid && win && !win.isHidden()) { log("FlankPane:", bid, "already open"); return; }
+  closePane();
+  opening = true;
+  log("FlankPane: opening", bid);
+  safe("launch suspended", () => app().launchApplicationWithIdentifier_suspended_(bid, true));
+  let tries = 0;
+  const poll = () => {
+    if (!opening) return;
+    const scene = findScene(bid);
+    if (!scene) {
+      if (++tries > 24) { opening = false; log("FlankPane: gave up waiting for scene of", bid); return; }
+      after(0.3, poll); return;
+    }
+    opening = false;
+    safe("show pane", () => showPane(bid, scene));
+  };
+  after(0.25, poll);
+}
+
+function showPane(bid, scene) {
+  if (!win && !buildPane()) return;
+  const ws = windowScene();
+  if (ws && !same(ws, safe("win scene", () => win.windowScene()))) win.setWindowScene_(ws);
+  setForeground(scene, true);
+
+  const Container = cls("_UISceneLayerHostContainerView");
+  if (!Container) { log("FlankPane: _UISceneLayerHostContainerView missing on this iOS"); return; }
+  let container = null;
+  // iOS 26/27 initializer first, older one as fallback (checking first avoids a raised exception,
+  // which would end SpringBoard when this script is not resident).
+  if (safe("responds initWithScene:debugDescription:", () => Container.instancesRespondToSelector_("initWithScene:debugDescription:")))
+    container = Container.alloc().initWithScene_debugDescription_(scene, "FlankPane");
+  else if (safe("responds initWithScene:", () => Container.instancesRespondToSelector_("initWithScene:")))
+    container = Container.alloc().initWithScene_(scene);
+  if (!container) { log("FlankPane: could not create scene container"); return; }
+
+  // Older systems need the layer host views built by hand; on 27 the container builds them itself
+  // and this loop simply finds the layers already hosted.
+  safe("host layers", () => {
+    const layers = toArray(container.scene().layerManager().layers());
+    log("FlankPane: scene layers:", layers.length);
+    if (layers.length && toArray(container.subviews()).length === 0) {
+      for (const layer of layers) {
+        const host = container._createHostViewForLayer_(layer);
+        if (host) container.addSubview_(host);
+      }
+    }
+  });
+
+  if (content) safe("remove old content", () => content.removeFromSuperview());
+  content = container;
+  panel.insertSubview_belowSubview_(content, bar);
+  panel.bringSubviewToFront_(grip);
+
+  const name = safe("display name", () =>
+    cls("SBApplicationController").sharedInstance().applicationWithBundleIdentifier_(bid).displayName());
+  title.setText_(String(name || bid));
+  openBid = bid; openScene = scene;
+  if (!frame) frame = defaultFrame();
+  layout();
+  win.setHidden_(false);
+  if (keepAlive) keepAlive();
+  keepAlive = every(1, () => { if (openScene) setForeground(openScene, true); });
+  log("FlankPane: window open for", bid);
+}
+
+// ---- keep our scene foreground while the pane is open ----
+hook("FBScene", "updateSettings:withTransitionContext:completion:", (self, orig, settings, ctx, completion) => {
+  if (openScene && same(self, openScene) && settings) {
+    const m = safe("force foreground", () => { const c = settings.mutableCopy(); c.setForeground_(true); return c; });
+    if (m) { orig(m, ctx, completion); return; }
+  }
+  orig(settings, ctx, completion);
+});
+
+// ---- long-press an icon -> 用浮窗打开 ----
+hook("SBIconView", "applicationShortcutItems", (self, orig) => {
+  const items = toArray(orig());
+  if (!enabled) return items;
+  const bid = safe("icon bundle id", () => self.applicationBundleIdentifier())
+           || safe("icon bundle id 2", () => self.applicationBundleIdentifierForShortcuts());
+  const Item = cls("SBSApplicationShortcutItem");
+  if (!bid || !Item) return items;
+  const item = Item.alloc().init();
+  item.setLocalizedTitle_("用浮窗打开");
+  item.setBundleIdentifierToLaunch_(String(bid));
+  item.setType_(TYPE);
+  items.push(item);
+  return items;
+});
+function handleShortcut(item, bid) {
+  if (!item || safe("shortcut type", () => item.type()) !== TYPE) return false;
+  const target = bid || safe("shortcut bundle", () => item.bundleIdentifierToLaunch());
+  if (target) after(0.35, () => openPane(String(target)));   // let the menu close first
+  return true;
+}
+// iOS 17+ (seen on 27): the menu is dispatched by this provider class.
+hook("SBHIconViewApplicationShortcutsContextMenuProvider",
+     "shouldActivateApplicationShortcutItem:atIndex:forIconView:",
+     (self, orig, item, index, iconView) => handleShortcut(item, null) ? false : orig(item, index, iconView));
+hook("+SBHIconViewApplicationShortcutsContextMenuProvider",
+     "activateShortcut:withBundleIdentifier:forIconView:",
+     (self, orig, item, bid, iconView) => { if (!handleShortcut(item, bid)) orig(item, bid, iconView); });
+
+// ---- settings: open/close from the tweak's own page ----
+let lastOpenPref = !!pref("open");
+onPrefs(() => {
+  const want = !!pref("open");
+  if (want === lastOpenPref) { if (win && !win.isHidden()) { frame = defaultFrame(); layout(); } return; }
+  lastOpenPref = want;
+  if (want) openPane(String(pref("bundleId") || "").trim());
+  else closePane();
+});
+onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
+
+log("FlankPane 0.1.0 loaded on", device.model, "iOS", device.system,
+    Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
