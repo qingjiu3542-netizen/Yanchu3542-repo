@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.7) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -14,7 +14,7 @@
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 let enabled = true;
-let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null;
+let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null, moveHandler = null, resizeHandler = null;
 let openBid = null, openScene = null, keepAlive = null, opening = false;
 let frame = null;                     // [x, y, w, h] of the pane, in interface coordinates
 let drag = null;                      // {mode: "move"|"resize", sx, sy, f:[...]}
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.6 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.7 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -193,11 +193,11 @@ function layout() {
   grip.setFrame_([w - 34, h - 34, 34, 34]);
   if (content) {
     // The scene renders at full-screen size; scale it down into the pane (MilkyWay's approach).
-    const cw = w, ch = h - BAR, k = Math.min(cw / sw, ch / sh);
+    const cw = w, ch = h - BAR;
     content.setTransform_([1, 0, 0, 1, 0, 0]);
     content.setBounds_([0, 0, sw, sh]);
     content.setCenter_([cw / 2, BAR + ch / 2]);
-    content.setTransform_([k, 0, 0, k, 0, 0]);
+    content.setTransform_([cw / sw, 0, 0, ch / sh, 0, 0]);   // fill the pane (16:9 etc.)
   }
 }
 function buildPane() {
@@ -214,6 +214,10 @@ function buildPane() {
   panel.setClipsToBounds_(true);
   panel.layer().setCornerRadius_(18);
   win.addSubview_(panel);
+  moveHandler = cls("UIActivityIndicatorView").alloc().init();
+  resizeHandler = cls("UIActivityIndicatorView").alloc().init();
+  moveHandler.setHidden_(true); resizeHandler.setHidden_(true);
+  panel.addSubview_(moveHandler); panel.addSubview_(resizeHandler);
 
   bar = cls("UIView").alloc().initWithFrame_([0, 0, 300, BAR]);
   bar.setBackgroundColor_(color("secondarySystemBackgroundColor"));
@@ -227,6 +231,7 @@ function buildPane() {
   x.setFrame_([300 - 42, 3, 30, 30]);
   x.setAutoresizingMask_(1);                      // flexible left margin: stays at the right edge
   if (Panel) x.addTarget_action_forControlEvents_(panel, "fp_close:", 64);
+  else x.addTarget_action_forControlEvents_(moveHandler, "startAnimating", 64);
   bar.addSubview_(x);
 
   grip = cls("UIView").alloc().initWithFrame_([266, 366, 34, 34]);
@@ -238,6 +243,11 @@ function buildPane() {
     const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(panel, "fp_pan:");
     bar.addGestureRecognizer_(pan);
     const rz = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(panel, "fp_resize:");
+    grip.addGestureRecognizer_(rz);
+  } else {
+    const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(moveHandler, "setColor:");
+    bar.addGestureRecognizer_(pan);
+    const rz = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(resizeHandler, "setColor:");
     grip.addGestureRecognizer_(rz);
   }
   return true;
@@ -276,6 +286,16 @@ function hostLayers() {
     }
   });
 }
+hook("UIActivityIndicatorView", "startAnimating", (self, orig) => {
+  if (moveHandler && same(self, moveHandler)) { closePane(); return; }
+  orig();
+});
+hook("UIActivityIndicatorView", "setColor:", (self, orig, g) => {
+  if (moveHandler && same(self, moveHandler)) { safe("pan", () => onPan(g, "move")); return; }
+  if (resizeHandler && same(self, resizeHandler)) { safe("resize", () => onPan(g, "resize")); return; }
+  orig(g);
+});
+
 function closePane() {
   if (keepAlive) { keepAlive(); keepAlive = null; }
   if (openScene) setForeground(openScene, false);
@@ -392,5 +412,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.6 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.7 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
