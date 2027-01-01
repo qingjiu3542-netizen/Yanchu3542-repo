@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.2) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,35 +54,34 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 only tried allScenes on SBMainWorkspace's scene manager, which does not have that
-// method on iOS 27 (seen in the first device log). Try every manager and every place
-// MilkyWay's native code looks: scene dictionaries, identity->handle maps, handle sets.
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.2 probed ivars with
+// valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
+// of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
+// that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
+// them, and fall back to guarded method lookups only.
 let diagDone = false;
+const captured = [];                          // FBScene objects seen since load
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
-function managers() {
-  const out = [], seen = [];
-  const add = m => { if (m && !seen.includes(String(m))) { seen.push(String(m)); out.push(m); } };
-  add(quiet(() => cls("SBMainWorkspace").sharedInstance().sceneManager()));
-  add(quiet(() => cls("FBSceneManager").sharedInstance()));
-  add(quiet(() => cls("SBSceneManagerCoordinator").mainDisplaySceneManager()));
-  const ws = windowScene();
-  if (ws) add(quiet(() => ws.sceneManager()));
-  return out;
+function has(obj, sel) { return !!quiet(() => obj && obj.respondsToSelector_(sel)); }
+function capture(scene) {
+  if (scene && !captured.some(x => String(x) === String(scene))) captured.push(scene);
 }
-function sceneOf(x) {                       // a scene, or a handle that holds one
+hook("FBScene", "init", (self, orig) => { const r = orig(); capture(r || self); return r; });
+function sceneOf(x) {
   if (!x) return null;
-  if (quiet(() => x.respondsToSelector_("layerManager"))) return x;
-  return quiet(() => x.scene());
+  if (has(x, "layerManager")) return x;
+  return has(x, "scene") ? quiet(() => x.scene()) : null;
 }
 function idOf(x) {
-  return quiet(() => x.identifier()) || quiet(() => x.sceneIdentifier()) || null;
+  return (has(x, "identifier") && quiet(() => x.identifier())) ||
+         (has(x, "sceneIdentifier") && quiet(() => x.sceneIdentifier())) || null;
 }
 function searchCollection(coll, bid, diag, label) {
   if (!coll) return null;
   const items = [];
-  const keys = quiet(() => coll.allKeys());
+  const keys = has(coll, "allKeys") ? quiet(() => coll.allKeys()) : null;
   if (keys) { for (const k of toArray(keys)) items.push([String(k), quiet(() => coll.objectForKey_(k))]); }
-  else for (const v of toArray(quiet(() => coll.allValues()) || coll)) items.push([null, v]);
+  else for (const v of toArray((has(coll, "allValues") && quiet(() => coll.allValues())) || coll)) items.push([null, v]);
   if (diag) diag.push(label + "=" + items.length);
   for (const [key, value] of items) {
     const scene = sceneOf(value);
@@ -91,35 +90,51 @@ function searchCollection(coll, bid, diag, label) {
   }
   return null;
 }
+function managers() {
+  const out = [], seen = [];
+  const add = m => { if (m && !seen.includes(String(m))) { seen.push(String(m)); out.push(m); } };
+  add(quiet(() => cls("SBMainWorkspace").sharedInstance().sceneManager()));
+  add(quiet(() => cls("FBSceneManager").sharedInstance()));
+  const coord = cls("SBSceneManagerCoordinator");
+  if (coord && has(coord, "mainDisplaySceneManager")) add(quiet(() => coord.mainDisplaySceneManager()));
+  const ws = windowScene();
+  if (ws && has(ws, "sceneManager")) add(quiet(() => ws.sceneManager()));
+  return out;
+}
 function findScene(bid) {
   const diag = diagDone ? null : [];
-  for (const mgr of managers()) {
-    const label = String(quiet(() => mgr.class()) || mgr);
-    if (diag) diag.push("mgr:" + label);
-    if (quiet(() => mgr.respondsToSelector_("allScenes"))) {
-      const hit = searchCollection(quiet(() => mgr.allScenes()), bid, diag, "allScenes");
-      if (hit) return hit;
-    }
-    for (const key of ["_scenesByID", "_scenes", "_allScenesByID", "_scenesByIdentifier",
-                       "_persistentMapSceneIdentityToSceneHandle", "_transientMapSceneIdentityToSceneHandle",
-                       "_externalApplicationSceneHandles", "_externalForegroundApplicationSceneHandles"]) {
-      const hit = searchCollection(quiet(() => mgr.valueForKey_(key)), bid, diag, key);
-      if (hit) return hit;
-    }
-    const workspace = quiet(() => mgr.valueForKey_("_workspace"));
-    if (workspace) for (const key of ["_allScenesByID", "_scenesByIdentifier", "_scenesByID"]) {
-      const hit = searchCollection(quiet(() => workspace.valueForKey_(key)), bid, diag, "ws" + key);
-      if (hit) return hit;
-    }
+  for (const scene of captured) {
+    const id = idOf(scene);
+    if (id && String(id).indexOf(bid) >= 0) return scene;
   }
-  // SBSceneManager class-side lookup by identity
-  const identity = quiet(() => cls("SBSceneIdentityProvider").identityForIdentifier_(bid));
-  if (identity) {
-    const handle = quiet(() => cls("SBSceneManager").existingSceneHandleForSceneIdentity_(identity));
-    const scene = sceneOf(handle);
+  if (diag) diag.push("captured=" + captured.length + "[" +
+    captured.map(x => String(idOf(x) || "?")).slice(0, 6).join(",") + "]");
+  // The SBApplication may hand us its scene/handle directly.
+  const sbApp = quiet(() => cls("SBApplicationController").sharedInstance().applicationWithBundleIdentifier_(bid));
+  if (sbApp) for (const sel of ["mainScene", "scene", "mainSceneHandle", "sceneHandle"]) {
+    if (!has(sbApp, sel)) continue;
+    const scene = sceneOf(quiet(() => sbApp[sel]()));
+    if (diag) diag.push("sbApp." + sel + "=" + (scene ? "scene" : "nil"));
     if (scene) return scene;
-    if (diag) diag.push("identityHandle=" + (handle ? "yes" : "no"));
   }
+  for (const mgr of managers()) {
+    if (diag) diag.push("mgr:" + String(quiet(() => mgr.class()) || mgr));
+    for (const sel of ["allScenes", "scenes", "allSceneHandles", "sceneHandles",
+                       "externalApplicationSceneHandles", "foregroundApplicationSceneHandles"]) {
+      if (!has(mgr, sel)) continue;
+      const hit = searchCollection(quiet(() => mgr[sel]()), bid, diag, sel);
+      if (hit) return hit;
+    }
+  }
+  const provider = cls("SBSceneIdentityProvider"), sbMgr = cls("SBSceneManager");
+  if (provider && sbMgr && has(provider, "identityForIdentifier:") &&
+      has(sbMgr, "existingSceneHandleForSceneIdentity:")) {
+    const identity = quiet(() => provider.identityForIdentifier_(bid));
+    const handle = identity && quiet(() => sbMgr.existingSceneHandleForSceneIdentity_(identity));
+    const scene = sceneOf(handle);
+    if (diag) diag.push("identityHandle=" + (scene ? "scene" : handle ? "handle-no-scene" : "no"));
+    if (scene) return scene;
+  } else if (diag) diag.push("identityLookup=unavailable");
   if (diag) { diagDone = true; log("FlankPane diag:", diag.join(" ")); }
   return null;
 }
@@ -302,6 +317,7 @@ function showPane(bid, scene) {
 
 // ---- keep our scene foreground while the pane is open ----
 hook("FBScene", "updateSettings:withTransitionContext:completion:", (self, orig, settings, ctx, completion) => {
+  capture(self);
   if (openScene && same(self, openScene) && settings) {
     const m = safe("force foreground", () => { const c = settings.mutableCopy(); c.setForeground_(true); return c; });
     if (m) { orig(m, ctx, completion); return; }
@@ -313,8 +329,10 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:", (self, orig,
 hook("SBIconView", "applicationShortcutItems", (self, orig) => {
   const items = toArray(orig());
   if (!enabled) return items;
-  const bid = safe("icon bundle id", () => self.applicationBundleIdentifier())
-           || safe("icon bundle id 2", () => self.applicationBundleIdentifierForShortcuts());
+  const bid = (has(self, "applicationBundleIdentifierForShortcuts") &&
+               quiet(() => self.applicationBundleIdentifierForShortcuts())) ||
+              (has(self, "applicationBundleIdentifier") &&
+               quiet(() => self.applicationBundleIdentifier()));
   const Item = cls("SBSApplicationShortcutItem");
   if (!bid || !Item) return items;
   const item = Item.alloc().init();
@@ -349,5 +367,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.1 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.2 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
