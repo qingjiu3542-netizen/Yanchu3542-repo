@@ -29,10 +29,10 @@
    "key": "aspect",
    "title": "浮窗比例",
    "kind": "choice",
-   "default": "16:9",
+   "default": "9:16",
    "options": [
-    "16:9",
     "9:16",
+    "16:9",
     "4:3",
     "3:4",
     "1:1",
@@ -45,5 +45,5 @@
   }
  ],
  "section": "Windows",
- "version": "0.1.7"
+ "version": "0.1.8"
 }
