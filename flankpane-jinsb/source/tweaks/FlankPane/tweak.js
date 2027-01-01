@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.2.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.6) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.5 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.6 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -319,6 +319,7 @@ function trayApps() {
 function hideTray() { if (trayWin) trayWin.setHidden_(true); }
 function toggleTray() { if (trayWin && !trayWin.isHidden()) hideTray(); else showTray(); }
 function showTray() {
+  if (trayWin && !trayWin.isHidden()) return;
   const bids = trayApps();
   if (!bids.length) { log("FlankPane: no recent apps yet; open one by long-press first"); return; }
   const scene = windowScene(); if (!scene) return;
@@ -558,5 +559,5 @@ onSwitch(on => { enabled = !!on;
   log("FlankPane:", enabled ? "on" : "off"); });
 after(1, () => { if (enabled && pref("ball") !== false) safe("show corner", showCorner); });
 
-log("FlankPane 0.2.5 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.6 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
