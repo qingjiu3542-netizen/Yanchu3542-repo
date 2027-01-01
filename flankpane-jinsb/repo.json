@@ -5,12 +5,12 @@
   {
    "id": "com.yanchu.flankpane",
    "name": "FlankPane 浮窗",
-   "version": "0.1.9",
+   "version": "0.2.0",
    "author": "Yanchu",
    "description": "长按桌面图标选「用浮窗打开」，应用就开在悬浮窗里：拖标题栏移动，拖右下角缩放，点 ✕ 关闭。iOS 27 / jinsb 版，第一版单窗。",
    "section": "Windows",
-   "file": "packages/com.yanchu.flankpane-0.1.9.json",
-   "sha256": "f3573ba24c5d8025ca95fe51b6b3cc548f4b844a21652bebe074bc1602373848"
+   "file": "packages/com.yanchu.flankpane-0.2.0.json",
+   "sha256": "0454ae5ce2e853e4eeb68ceb810327b3d55fed012f619e46f6cb115cc451b5ea"
   }
  ]
 }

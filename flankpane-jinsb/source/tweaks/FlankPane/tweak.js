@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.9) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.0) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.9 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.0 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -162,6 +162,11 @@ function setForeground(scene, fg) {
     const settings = scene.settings().mutableCopy();
     settings.setForeground_(!!fg);
     if (fg && has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
+    if (has(settings, "setFrame:")) {
+      const [sw, sh] = screenSize();
+      const sceneH = (fg && frame) ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
+      settings.setFrame_([0, 0, sw, sceneH]);   // app relayouts to the pane ratio, no stretch
+    }
     scene.updateSettings_withTransitionContext_(settings, null);
   });
 }
@@ -193,11 +198,11 @@ function layout() {
   grip.setFrame_([w - 34, h - 34, 34, 34]);
   if (content) {
     // The scene renders at full-screen size; scale it down into the pane (MilkyWay's approach).
-    const cw = w, ch = h - BAR;
+    const cw = w, ch = h - BAR, sceneH = Math.round(sw * ch / cw), k = cw / sw;
     content.setTransform_([1, 0, 0, 1, 0, 0]);
-    content.setBounds_([0, 0, sw, sh]);
+    content.setBounds_([0, 0, sw, sceneH]);
     content.setCenter_([cw / 2, BAR + ch / 2]);
-    content.setTransform_([cw / sw, 0, 0, ch / sh, 0, 0]);   // fill the pane (16:9 etc.)
+    content.setTransform_([k, 0, 0, k, 0, 0]);   // uniform scale, scene frame matches pane ratio
   }
 }
 function buildPane() {
@@ -280,9 +285,10 @@ function hostLayers() {
     log("FlankPane: scene layers:", layers.length, "hosted:", subs.length);
     for (const sub of subs) sub.removeFromSuperview();
     const [sw, sh] = screenSize();
+    const sceneH = frame ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
     for (const layer of layers) {
       const host = content._createHostViewForLayer_(layer);
-      if (host) { host.setFrame_([0, 0, sw, sh]); content.addSubview_(host); }
+      if (host) { host.setFrame_([0, 0, sw, sceneH]); content.addSubview_(host); }
     }
   });
 }
@@ -416,5 +422,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.9 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.0 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
