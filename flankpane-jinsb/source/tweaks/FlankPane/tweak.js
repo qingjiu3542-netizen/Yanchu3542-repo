@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.2.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.7) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.6 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.7 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -371,8 +371,11 @@ function showCorner() {
   btn.setTitleColor_forState_(color("secondaryLabelColor"), 0);
   btn.setAlpha_(0.6);
   btn.addTarget_action_forControlEvents_(cornerHandler, "startAnimating", 64);
-  const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(cornerHandler, "setColor:");
-  btn.addGestureRecognizer_(pan);
+  for (const dir of [4, 2]) {          // swipe up / swipe left, one call per swipe
+    const swipe = cls("UISwipeGestureRecognizer").alloc().initWithTarget_action_(cornerHandler, "startAnimating");
+    swipe.setDirection_(dir);
+    btn.addGestureRecognizer_(swipe);
+  }
   cornerWin.addSubview_(cornerHandler);
   cornerWin.addSubview_(btn);
   cornerWin.setHidden_(false);
@@ -559,5 +562,5 @@ onSwitch(on => { enabled = !!on;
   log("FlankPane:", enabled ? "on" : "off"); });
 after(1, () => { if (enabled && pref("ball") !== false) safe("show corner", showCorner); });
 
-log("FlankPane 0.2.6 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.7 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
