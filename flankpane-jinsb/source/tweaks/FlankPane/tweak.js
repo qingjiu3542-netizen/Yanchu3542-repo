@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.4) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -14,7 +14,7 @@
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 let enabled = true;
-let win = null, panel = null, bar = null, title = null, content = null, grip = null;
+let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null;
 let openBid = null, openScene = null, keepAlive = null, opening = false;
 let frame = null;                     // [x, y, w, h] of the pane, in interface coordinates
 let drag = null;                      // {mode: "move"|"resize", sx, sy, f:[...]}
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.3 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.4 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -161,6 +161,7 @@ function setForeground(scene, fg) {
   safe("setForeground", () => {
     const settings = scene.settings().mutableCopy();
     settings.setForeground_(!!fg);
+    if (fg && has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     scene.updateSettings_withTransitionContext_(settings, null);
   });
 }
@@ -219,6 +220,7 @@ function buildPane() {
   title.setTextColor_(color("labelColor"));
   bar.addSubview_(title);
   const x = cls("UIButton").buttonWithType_(7);   // close button
+  closeBtn = x;
   x.setFrame_([300 - 42, 3, 30, 30]);
   x.setAutoresizingMask_(1);                      // flexible left margin: stays at the right edge
   if (Panel) x.addTarget_action_forControlEvents_(panel, "fp_close:", 64);
@@ -255,6 +257,57 @@ function onPan(g, mode) {
   layout();
   if (state === 3 || state === 4) drag = null;
 }
+
+function hostLayers() {
+  if (!content || !openScene) return;
+  safe("host layers", () => {
+    const layers = toArray(openScene.layerManager().layers());
+    const subs = toArray(content.subviews());
+    if (layers.length && layers.length === subs.length) return;
+    log("FlankPane: scene layers:", layers.length, "hosted:", subs.length);
+    for (const sub of subs) sub.removeFromSuperview();
+    const [sw, sh] = screenSize();
+    for (const layer of layers) {
+      const host = content._createHostViewForLayer_(layer);
+      if (host) { host.setFrame_([0, 0, sw, sh]); content.addSubview_(host); }
+    }
+  });
+}
+// Touch handling that works even when the script runs inside jinsb (no newClass):
+// watch touches on our own bar/grip/close button only.
+let touchDrag = null;
+hook("UIView", "touchesBegan:withEvent:", (self, orig, touches, event) => {
+  if (win && !win.isHidden() && (same(self, bar) || same(self, grip))) {
+    const t = toArray(touches)[0];
+    if (t && frame) touchDrag = { mode: same(self, grip) ? "resize" : "move",
+                                  loc: t.locationInView_(win), f: frame.slice() };
+  }
+  orig(touches, event);
+});
+hook("UIView", "touchesMoved:withEvent:", (self, orig, touches, event) => {
+  if (touchDrag && (same(self, bar) || same(self, grip))) {
+    const t = toArray(touches)[0];
+    if (t) {
+      const loc = t.locationInView_(win), dx = loc[0] - touchDrag.loc[0], dy = loc[1] - touchDrag.loc[1];
+      const [sw, sh] = screenSize(), f = touchDrag.f;
+      frame = touchDrag.mode === "move"
+        ? [Math.min(Math.max(f[0] + dx, -f[2] + 60), sw - 60),
+           Math.min(Math.max(f[1] + dy, 0), sh - BAR), f[2], f[3]]
+        : [f[0], f[1], Math.round(Math.min(Math.max(f[2] + dx, 200), sw)),
+           Math.round(Math.min(Math.max(f[3] + dy, 240), sh))];
+      layout();
+    }
+  }
+  orig(touches, event);
+});
+hook("UIView", "touchesEnded:withEvent:", (self, orig, touches, event) => {
+  touchDrag = null;
+  orig(touches, event);
+});
+hook("UIButton", "sendActionsForControlEvents:", (self, orig, events) => {
+  if (closeBtn && same(self, closeBtn)) { closePane(); return; }
+  orig(events);
+});
 
 function closePane() {
   if (keepAlive) { keepAlive(); keepAlive = null; }
@@ -303,33 +356,20 @@ function showPane(bid, scene) {
     container = Container.alloc().initWithScene_(scene);
   if (!container) { log("FlankPane: could not create scene container"); return; }
 
-  // Older systems need the layer host views built by hand; on 27 the container builds them itself
-  // and this loop simply finds the layers already hosted.
-  safe("host layers", () => {
-    const layers = toArray(container.scene().layerManager().layers());
-    log("FlankPane: scene layers:", layers.length);
-    if (layers.length && toArray(container.subviews()).length === 0) {
-      for (const layer of layers) {
-        const host = container._createHostViewForLayer_(layer);
-        if (host) container.addSubview_(host);
-      }
-    }
-  });
-
-  if (content) safe("remove old content", () => content.removeFromSuperview());
   content = container;
+  openBid = bid; openScene = scene;
+  hostLayers();
   panel.insertSubview_belowSubview_(content, bar);
   panel.bringSubviewToFront_(grip);
 
   const name = safe("display name", () =>
     cls("SBApplicationController").sharedInstance().applicationWithBundleIdentifier_(bid).displayName());
   title.setText_(String(name || bid));
-  openBid = bid; openScene = scene;
   if (!frame) frame = defaultFrame();
   layout();
   win.setHidden_(false);
   if (keepAlive) keepAlive();
-  keepAlive = every(1, () => { if (openScene) setForeground(openScene, true); });
+  keepAlive = every(1, () => { if (openScene) { setForeground(openScene, true); hostLayers(); } });
   log("FlankPane: window open for", bid);
 }
 
@@ -385,5 +425,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.3 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.4 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
