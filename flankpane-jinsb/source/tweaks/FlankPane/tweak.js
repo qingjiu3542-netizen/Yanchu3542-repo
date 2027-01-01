@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.6) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.5 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.6 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -276,42 +276,6 @@ function hostLayers() {
     }
   });
 }
-// Touch handling that works even when the script runs inside jinsb (no newClass):
-// watch touches on our own bar/grip/close button only.
-let touchDrag = null;
-hook("UIView", "touchesBegan:withEvent:", (self, orig, touches, event) => {
-  if (win && !win.isHidden() && (same(self, bar) || same(self, grip))) {
-    const t = toArray(touches)[0];
-    if (t && frame) touchDrag = { mode: same(self, grip) ? "resize" : "move",
-                                  loc: t.locationInView_(win), f: frame.slice() };
-  }
-  orig(touches, event);
-});
-hook("UIView", "touchesMoved:withEvent:", (self, orig, touches, event) => {
-  if (touchDrag && (same(self, bar) || same(self, grip))) {
-    const t = toArray(touches)[0];
-    if (t) {
-      const loc = t.locationInView_(win), dx = loc[0] - touchDrag.loc[0], dy = loc[1] - touchDrag.loc[1];
-      const [sw, sh] = screenSize(), f = touchDrag.f;
-      frame = touchDrag.mode === "move"
-        ? [Math.min(Math.max(f[0] + dx, -f[2] + 60), sw - 60),
-           Math.min(Math.max(f[1] + dy, 0), sh - BAR), f[2], f[3]]
-        : [f[0], f[1], Math.round(Math.min(Math.max(f[2] + dx, 200), sw)),
-           Math.round(Math.min(Math.max(f[3] + dy, 240), sh))];
-      layout();
-    }
-  }
-  orig(touches, event);
-});
-hook("UIView", "touchesEnded:withEvent:", (self, orig, touches, event) => {
-  touchDrag = null;
-  orig(touches, event);
-});
-hook("UIButton", "sendActionsForControlEvents:", (self, orig, events) => {
-  if (closeBtn && same(self, closeBtn)) { closePane(); return; }
-  orig(events);
-});
-
 function closePane() {
   if (keepAlive) { keepAlive(); keepAlive = null; }
   if (openScene) setForeground(openScene, false);
@@ -323,7 +287,7 @@ function closePane() {
 
 function openPane(bid) {
   if (!enabled || !bid || opening) return;
-  if (openBid === bid && win && !win.isHidden()) { log("FlankPane:", bid, "already open"); return; }
+  if (openBid === bid && win && !win.isHidden()) { closePane(); return; }
   closePane();
   opening = true; diagDone = false;
   log("FlankPane: opening", bid);
@@ -428,5 +392,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.5 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.6 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
