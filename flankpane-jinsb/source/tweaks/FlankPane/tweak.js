@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.3) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.2 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.3 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -67,6 +67,15 @@ function capture(scene) {
   if (scene && !captured.some(x => String(x) === String(scene))) captured.push(scene);
 }
 hook("FBScene", "init", (self, orig) => { const r = orig(); capture(r || self); return r; });
+for (const sel of ["setSettings:", "_setSettings:", "setClientSettings:", "activateWithTransitionContext:"]) {
+  hook("FBScene", sel, (self, orig, a) => { capture(self); return orig(a); });
+}
+hook("FBSceneLayerManager", "_setLayers:", (self, orig, layers) => {
+  if (has(self, "scene")) capture(quiet(() => self.scene()));
+  if (has(self, "delegate")) capture(quiet(() => self.delegate()));
+  return orig(layers);
+});
+hook("SBSceneHandle", "init", (self, orig) => { const r = orig(); capture(r || self); return r; });
 function sceneOf(x) {
   if (!x) return null;
   if (has(x, "layerManager")) return x;
@@ -103,9 +112,10 @@ function managers() {
 }
 function findScene(bid) {
   const diag = diagDone ? null : [];
-  for (const scene of captured) {
-    const id = idOf(scene);
-    if (id && String(id).indexOf(bid) >= 0) return scene;
+  for (const item of captured) {
+    const scene = sceneOf(item);
+    const id = idOf(item) || (scene && idOf(scene));
+    if (id && String(id).indexOf(bid) >= 0 && scene) return scene;
   }
   if (diag) diag.push("captured=" + captured.length + "[" +
     captured.map(x => String(idOf(x) || "?")).slice(0, 6).join(",") + "]");
@@ -126,15 +136,23 @@ function findScene(bid) {
       if (hit) return hit;
     }
   }
+  for (const mgr of managers()) {
+    for (const sel of ["sceneWithIdentifier:", "sceneForIdentifier:", "existingSceneWithIdentifier:"]) {
+      if (!has(mgr, sel)) continue;
+      const scene = sceneOf(quiet(() => mgr[sel.replace(":", "_")](bid)));
+      if (diag) diag.push(sel + "=" + (scene ? "scene" : "nil"));
+      if (scene) return scene;
+    }
+  }
   const provider = cls("SBSceneIdentityProvider"), sbMgr = cls("SBSceneManager");
-  if (provider && sbMgr && has(provider, "identityForIdentifier:") &&
-      has(sbMgr, "existingSceneHandleForSceneIdentity:")) {
+  if (provider && sbMgr) {
     const identity = quiet(() => provider.identityForIdentifier_(bid));
     const handle = identity && quiet(() => sbMgr.existingSceneHandleForSceneIdentity_(identity));
     const scene = sceneOf(handle);
-    if (diag) diag.push("identityHandle=" + (scene ? "scene" : handle ? "handle-no-scene" : "no"));
+    if (diag) diag.push("identity=" + (identity ? "yes" : "no") +
+                        " handle=" + (scene ? "scene" : handle ? "handle-no-scene" : "no"));
     if (scene) return scene;
-  } else if (diag) diag.push("identityLookup=unavailable");
+  }
   if (diag) { diagDone = true; log("FlankPane diag:", diag.join(" ")); }
   return null;
 }
@@ -367,5 +385,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.2 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.3 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
