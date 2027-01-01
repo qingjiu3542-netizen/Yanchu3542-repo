@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.1) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,22 +54,73 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-function sceneManager() {
-  const mgr = safe("SBMainWorkspace", () => cls("SBMainWorkspace").sharedInstance().sceneManager());
-  if (mgr) return mgr;
-  return safe("FBSceneManager", () => cls("FBSceneManager").sharedInstance());
+// v0.1.0 only tried allScenes on SBMainWorkspace's scene manager, which does not have that
+// method on iOS 27 (seen in the first device log). Try every manager and every place
+// MilkyWay's native code looks: scene dictionaries, identity->handle maps, handle sets.
+let diagDone = false;
+function quiet(fn) { try { return fn(); } catch (e) { return null; } }
+function managers() {
+  const out = [], seen = [];
+  const add = m => { if (m && !seen.includes(String(m))) { seen.push(String(m)); out.push(m); } };
+  add(quiet(() => cls("SBMainWorkspace").sharedInstance().sceneManager()));
+  add(quiet(() => cls("FBSceneManager").sharedInstance()));
+  add(quiet(() => cls("SBSceneManagerCoordinator").mainDisplaySceneManager()));
+  const ws = windowScene();
+  if (ws) add(quiet(() => ws.sceneManager()));
+  return out;
+}
+function sceneOf(x) {                       // a scene, or a handle that holds one
+  if (!x) return null;
+  if (quiet(() => x.respondsToSelector_("layerManager"))) return x;
+  return quiet(() => x.scene());
+}
+function idOf(x) {
+  return quiet(() => x.identifier()) || quiet(() => x.sceneIdentifier()) || null;
+}
+function searchCollection(coll, bid, diag, label) {
+  if (!coll) return null;
+  const items = [];
+  const keys = quiet(() => coll.allKeys());
+  if (keys) { for (const k of toArray(keys)) items.push([String(k), quiet(() => coll.objectForKey_(k))]); }
+  else for (const v of toArray(quiet(() => coll.allValues()) || coll)) items.push([null, v]);
+  if (diag) diag.push(label + "=" + items.length);
+  for (const [key, value] of items) {
+    const scene = sceneOf(value);
+    const id = idOf(value) || (scene && idOf(scene)) || key;
+    if (id && String(id).indexOf(bid) >= 0 && scene) return scene;
+  }
+  return null;
 }
 function findScene(bid) {
-  const mgr = sceneManager();
-  if (!mgr) { log("FlankPane: no scene manager"); return null; }
-  const scenes = toArray(safe("allScenes", () => mgr.allScenes()));
-  const ids = [];
-  for (const sc of scenes) {
-    const id = safe("scene identifier", () => sc.identifier());
-    if (id) ids.push(String(id));
-    if (id && String(id).indexOf(bid) >= 0) return sc;
+  const diag = diagDone ? null : [];
+  for (const mgr of managers()) {
+    const label = String(quiet(() => mgr.class()) || mgr);
+    if (diag) diag.push("mgr:" + label);
+    if (quiet(() => mgr.respondsToSelector_("allScenes"))) {
+      const hit = searchCollection(quiet(() => mgr.allScenes()), bid, diag, "allScenes");
+      if (hit) return hit;
+    }
+    for (const key of ["_scenesByID", "_scenes", "_allScenesByID", "_scenesByIdentifier",
+                       "_persistentMapSceneIdentityToSceneHandle", "_transientMapSceneIdentityToSceneHandle",
+                       "_externalApplicationSceneHandles", "_externalForegroundApplicationSceneHandles"]) {
+      const hit = searchCollection(quiet(() => mgr.valueForKey_(key)), bid, diag, key);
+      if (hit) return hit;
+    }
+    const workspace = quiet(() => mgr.valueForKey_("_workspace"));
+    if (workspace) for (const key of ["_allScenesByID", "_scenesByIdentifier", "_scenesByID"]) {
+      const hit = searchCollection(quiet(() => workspace.valueForKey_(key)), bid, diag, "ws" + key);
+      if (hit) return hit;
+    }
   }
-  log("FlankPane: scene for", bid, "not found; allScenes has", scenes.length, ids.slice(0, 8).join(", "));
+  // SBSceneManager class-side lookup by identity
+  const identity = quiet(() => cls("SBSceneIdentityProvider").identityForIdentifier_(bid));
+  if (identity) {
+    const handle = quiet(() => cls("SBSceneManager").existingSceneHandleForSceneIdentity_(identity));
+    const scene = sceneOf(handle);
+    if (scene) return scene;
+    if (diag) diag.push("identityHandle=" + (handle ? "yes" : "no"));
+  }
+  if (diag) { diagDone = true; log("FlankPane diag:", diag.join(" ")); }
   return null;
 }
 function setForeground(scene, fg) {
@@ -185,7 +236,7 @@ function openPane(bid) {
   if (!enabled || !bid || opening) return;
   if (openBid === bid && win && !win.isHidden()) { log("FlankPane:", bid, "already open"); return; }
   closePane();
-  opening = true;
+  opening = true; diagDone = false;
   log("FlankPane: opening", bid);
   safe("launch suspended", () => app().launchApplicationWithIdentifier_suspended_(bid, true));
   let tries = 0;
@@ -298,5 +349,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.0 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.1 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");

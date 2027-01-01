@@ -1,1 +1,35 @@
-{"author":"Yanchu","description":"长按桌面图标选「用浮窗打开」，应用就开在悬浮窗里：拖标题栏移动，拖右下角缩放，点 ✕ 关闭。iOS 27 / jinsb 版，第一版单窗。","id":"com.yanchu.flankpane","name":"FlankPane 浮窗","prefs":[{"default":"com.apple.mobilesafari","key":"bundleId","kind":"text","title":"应用 Bundle ID"},{"default":false,"key":"open","kind":"switch","title":"打开浮窗（用上面的 Bundle ID）"},{"default":72,"key":"width","kind":"slider","max":95,"min":40,"step":1,"title":"浮窗宽度（屏幕 %）"},{"kind":"note","title":"也可以长按桌面图标，在菜单里选「用浮窗打开」。拖动、缩放和关闭按钮需要 jinsb 的「Stay without jinsb」保持开启（默认开）。"}],"section":"Windows","version":"0.1.0"}
+{
+ "author": "Yanchu",
+ "description": "长按桌面图标选「用浮窗打开」，应用就开在悬浮窗里：拖标题栏移动，拖右下角缩放，点 ✕ 关闭。iOS 27 / jinsb 版，第一版单窗。",
+ "id": "com.yanchu.flankpane",
+ "name": "FlankPane 浮窗",
+ "prefs": [
+  {
+   "default": "com.apple.mobilesafari",
+   "key": "bundleId",
+   "kind": "text",
+   "title": "应用 Bundle ID"
+  },
+  {
+   "default": false,
+   "key": "open",
+   "kind": "switch",
+   "title": "打开浮窗（用上面的 Bundle ID）"
+  },
+  {
+   "default": 72,
+   "key": "width",
+   "kind": "slider",
+   "max": 95,
+   "min": 40,
+   "step": 1,
+   "title": "浮窗宽度（屏幕 %）"
+  },
+  {
+   "kind": "note",
+   "title": "也可以长按桌面图标，在菜单里选「用浮窗打开」。拖动、缩放和关闭按钮需要 jinsb 的「Stay without jinsb」保持开启（默认开）。"
+  }
+ ],
+ "section": "Windows",
+ "version": "0.1.1"
+}
