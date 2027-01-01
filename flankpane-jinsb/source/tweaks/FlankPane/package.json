@@ -41,9 +41,21 @@
   },
   {
    "key": "ball",
-   "title": "悬浮球（点开/关上次浮窗，可拖动）",
+   "title": "右下角滑出应用列表",
    "kind": "switch",
    "default": true
+  },
+  {
+   "key": "apps",
+   "title": "列表应用 Bundle ID（逗号分隔，留空用最近使用）",
+   "kind": "text",
+   "default": ""
+  },
+  {
+   "key": "recents",
+   "title": "最近使用（自动记录）",
+   "kind": "text",
+   "default": ""
   },
   {
    "kind": "note",
@@ -51,5 +63,5 @@
   }
  ],
  "section": "Windows",
- "version": "0.2.3"
+ "version": "0.2.4"
 }

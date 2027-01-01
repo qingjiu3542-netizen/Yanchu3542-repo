@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.2.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.4) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -14,7 +14,7 @@
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 let enabled = true;
-let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null, moveHandler = null, resizeHandler = null, ballWin = null, ballBtn = null, ballHandler = null, lastBid = null, kbWin = null, hostedHosts = [];
+let win = null, panel = null, bar = null, title = null, content = null, grip = null, closeBtn = null, moveHandler = null, resizeHandler = null, cornerWin = null, cornerHandler = null, trayWin = null, trayHandlers = [], trayBids = [], lastBid = null, kbWin = null, hostedHosts = [];
 let openBid = null, openScene = null, keepAlive = null, opening = false;
 let frame = null;                     // [x, y, w, h] of the pane, in interface coordinates
 let drag = null;                      // {mode: "move"|"resize", sx, sy, f:[...]}
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.3 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.4 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -314,39 +314,71 @@ function hostLayers() {
     if (kbWin && !hostedHosts.some(h => same(quiet(() => h.window()), kbWin))) kbWin.setHidden_(true);
   });
 }
-let ballDrag = null;
-function onBallPan(g) {
-  const state = Number(g.state()), t = g.translationInView_(ballWin);
-  if (state === 1) { ballDrag = ballWin.frame(); return; }
-  if (!ballDrag) return;
-  const [sw, sh] = screenSize();
-  ballWin.setFrame_([Math.min(Math.max(ballDrag[0] + t[0], 0), sw - 52),
-                     Math.min(Math.max(ballDrag[1] + t[1], 40), sh - 90), 52, 52]);
-  if (state === 3 || state === 4) ballDrag = null;
+function trayApps() {
+  const configured = String(pref("apps") || "").split(",").map(x => x.trim()).filter(Boolean);
+  if (configured.length) return configured.slice(0, 6);
+  return String(pref("recents") || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 6);
 }
-function showBall() {
-  if (ballWin) { ballWin.setHidden_(false); return; }
+function hideTray() { if (trayWin) trayWin.setHidden_(true); }
+function toggleTray() { if (trayWin && !trayWin.isHidden()) hideTray(); else showTray(); }
+function showTray() {
+  const bids = trayApps();
+  if (!bids.length) { log("FlankPane: no recent apps yet; open one by long-press first"); return; }
+  const scene = windowScene(); if (!scene) return;
+  const [sw, sh] = screenSize(), rowH = 48, w = 230, h = bids.length * rowH + 12;
+  if (!trayWin) {
+    trayWin = cls("UIWindow").alloc().initWithWindowScene_(scene);
+    trayWin.setWindowLevel_(952);
+    trayWin.setBackgroundColor_(color("clearColor"));
+  }
+  for (const sub of toArray(trayWin.subviews())) sub.removeFromSuperview();
+  trayHandlers = []; trayBids = bids;
+  const panel = cls("UIView").alloc().initWithFrame_([0, 0, w, h]);
+  panel.setBackgroundColor_(color("secondarySystemBackgroundColor"));
+  panel.layer().setCornerRadius_(16);
+  panel.setClipsToBounds_(true);
+  trayWin.addSubview_(panel);
+  bids.forEach((bid, i) => {
+    const handler = cls("UIActivityIndicatorView").alloc().init();
+    handler.setHidden_(true);
+    trayHandlers.push(handler);
+    panel.addSubview_(handler);
+    const btn = cls("UIButton").buttonWithType_(1);
+    btn.setFrame_([6, 6 + i * rowH, w - 12, rowH - 4]);
+    const name = safe("tray name", () =>
+      cls("SBApplicationController").sharedInstance().applicationWithBundleIdentifier_(bid).displayName());
+    btn.setTitle_forState_(String(name || bid), 0);
+    btn.setTitleColor_forState_(color("labelColor"), 0);
+    btn.setBackgroundColor_(color("tertiarySystemFillColor"));
+    btn.layer().setCornerRadius_(10);
+    btn.addTarget_action_forControlEvents_(handler, "startAnimating", 64);
+    panel.addSubview_(btn);
+  });
+  trayWin.setFrame_([sw - w - 10, sh - h - 70, w, h]);
+  trayWin.setHidden_(false);
+}
+function showCorner() {
+  if (cornerWin) { cornerWin.setHidden_(false); return; }
   const scene = windowScene(); if (!scene) return;
   const [sw, sh] = screenSize();
-  ballWin = cls("UIWindow").alloc().initWithWindowScene_(scene);
-  ballWin.setFrame_([sw - 60, Math.round(sh * 0.55), 52, 52]);
-  ballWin.setWindowLevel_(951);
-  ballWin.setBackgroundColor_(color("clearColor"));
-  ballHandler = cls("UIActivityIndicatorView").alloc().init();
-  ballHandler.setHidden_(true);
-  ballBtn = cls("UIButton").buttonWithType_(1);
-  ballBtn.setFrame_([0, 0, 52, 52]);
-  ballBtn.setTitle_forState_("浮", 0);
-  ballBtn.setBackgroundColor_(color("systemBlueColor"));
-  ballBtn.layer().setCornerRadius_(26);
-  ballBtn.setAlpha_(0.85);
-  ballBtn.addTarget_action_forControlEvents_(ballHandler, "startAnimating", 64);
-  const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(ballHandler, "setColor:");
-  ballBtn.addGestureRecognizer_(pan);
-  ballWin.addSubview_(ballHandler);
-  ballWin.addSubview_(ballBtn);
-  ballWin.setHidden_(false);
-  log("FlankPane: ball shown");
+  cornerWin = cls("UIWindow").alloc().initWithWindowScene_(scene);
+  cornerWin.setFrame_([sw - 48, sh - 110, 48, 64]);
+  cornerWin.setWindowLevel_(951);
+  cornerWin.setBackgroundColor_(color("clearColor"));
+  cornerHandler = cls("UIActivityIndicatorView").alloc().init();
+  cornerHandler.setHidden_(true);
+  const btn = cls("UIButton").buttonWithType_(1);
+  btn.setFrame_([0, 0, 48, 64]);
+  btn.setTitle_forState_("‹", 0);
+  btn.setTitleColor_forState_(color("secondaryLabelColor"), 0);
+  btn.setAlpha_(0.6);
+  btn.addTarget_action_forControlEvents_(cornerHandler, "startAnimating", 64);
+  const pan = cls("UIPanGestureRecognizer").alloc().initWithTarget_action_(cornerHandler, "setColor:");
+  btn.addGestureRecognizer_(pan);
+  cornerWin.addSubview_(cornerHandler);
+  cornerWin.addSubview_(btn);
+  cornerWin.setHidden_(false);
+  log("FlankPane: corner trigger shown");
 }
 
 function closePane() {
@@ -365,6 +397,11 @@ function openPane(bid) {
   closePane();
   opening = true; diagDone = false;
   lastBid = bid;
+  safe("save recent", () => {
+    const recents = String(pref("recents") || "").split(",").map(x => x.trim()).filter(x => x && x !== bid);
+    recents.unshift(bid);
+    if (typeof setPref === "function") setPref("recents", recents.slice(0, 6).join(","));
+  });
   log("FlankPane: opening", bid);
   safe("launch suspended", () => app().launchApplicationWithIdentifier_suspended_(bid, true));
   let tries = 0;
@@ -469,10 +506,11 @@ onPrefs(() => {
   if (want) openPane(String(pref("bundleId") || "").trim());
   else closePane();
 });
-onSwitch(on => { enabled = !!on; if (!enabled) { closePane(); if (ballWin) ballWin.setHidden_(true); }
-  else if (pref("ball") !== false) safe("show ball", showBall);
+onSwitch(on => { enabled = !!on;
+  if (!enabled) { closePane(); hideTray(); if (cornerWin) cornerWin.setHidden_(true); }
+  else if (pref("ball") !== false) safe("show corner", showCorner);
   log("FlankPane:", enabled ? "on" : "off"); });
-after(1, () => { if (enabled && pref("ball") !== false) safe("show ball", showBall); });
+after(1, () => { if (enabled && pref("ball") !== false) safe("show corner", showCorner); });
 
-log("FlankPane 0.2.3 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.4 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
