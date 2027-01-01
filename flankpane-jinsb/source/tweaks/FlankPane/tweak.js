@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.2.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.2.5) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.4 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.2.5 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -67,9 +67,6 @@ function capture(scene) {
   if (scene && !captured.some(x => String(x) === String(scene))) captured.push(scene);
 }
 hook("FBScene", "init", (self, orig) => { const r = orig(); capture(r || self); return r; });
-for (const sel of ["setSettings:", "_setSettings:", "setClientSettings:", "activateWithTransitionContext:"]) {
-  hook("FBScene", sel, (self, orig, a) => { capture(self); return orig(a); });
-}
 hook("FBSceneLayerManager", "_setLayers:", (self, orig, layers) => {
   if (has(self, "scene")) capture(quiet(() => self.scene()));
   if (has(self, "delegate")) capture(quiet(() => self.delegate()));
@@ -423,9 +420,58 @@ function showPane(bid, scene) {
   const ws = windowScene();
   if (ws && !same(ws, safe("win scene", () => win.windowScene()))) win.setWindowScene_(ws);
   setForeground(scene, true);
-  if (has(scene, "activateWithTransitionContext:"))
-    safe("activate scene", () => scene.activateWithTransitionContext_(null));
 
+  const native = safe("native scene view", () => {
+    let handle = captured.find(x => { const sc = sceneOf(x); return sc && same(sc, scene) && has(x, "newSceneViewController"); });
+    if (!handle) for (const mgr of managers()) {
+      if (has(mgr, "existingSceneHandleForScene:"))
+        handle = quiet(() => mgr.existingSceneHandleForScene_(scene));
+      if (handle) break;
+    }
+    if (!handle) {
+      const provider = cls("SBSceneIdentityProvider"), sbMgr = cls("SBSceneManager");
+      const identity = provider && quiet(() => provider.identityForIdentifier_(bid));
+      if (identity && sbMgr) handle = quiet(() => sbMgr.existingSceneHandleForSceneIdentity_(identity));
+    }
+    log("FlankPane: scene handle", handle ? String(quiet(() => handle.class()) || "yes") : "none");
+    if (!handle || !has(handle, "newSceneViewController")) return null;
+    const vc = handle.newSceneViewController();
+    if (!vc) return null;
+    const [sw, sh] = screenSize();
+    const sceneH = frame ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
+    if (has(vc, "setContentReferenceSize:withContentOrientation:withContainerOrientation:"))
+      vc.setContentReferenceSize_withContentOrientation_withContainerOrientation_([sw, sceneH], 1, 1);
+    if (has(vc, "setSceneResizesHostedContext:")) vc.setSceneResizesHostedContext_(true);
+    const view = vc.view();
+    const inner = has(vc, "_sceneView") ? quiet(() => vc._sceneView()) : null;
+    for (const v of [view, inner]) {
+      if (!v) continue;
+      v.setFrame_([0, 0, sw, sceneH]);
+      if (has(v, "setActive:")) v.setActive_(true);
+      if (has(v, "setVisible:")) v.setVisible_(true);
+      if (has(v, "setDisplayMode:animationFactory:completion:"))
+        v.setDisplayMode_animationFactory_completion_(4, null, null);
+    }
+    if (has(vc, "setDisplayMode:animationFactory:completion:"))
+      vc.setDisplayMode_animationFactory_completion_(4, null, null);
+    return view;
+  });
+  if (native) {
+    content = native;
+    openBid = bid; openScene = scene;
+    panel.insertSubview_belowSubview_(content, bar);
+    panel.bringSubviewToFront_(grip);
+    const name = safe("display name", () =>
+      cls("SBApplicationController").sharedInstance().applicationWithBundleIdentifier_(bid).displayName());
+    title.setText_(String(name || bid));
+    if (!frame) frame = defaultFrame();
+    layout();
+    win.setHidden_(false);
+    if (keepAlive) keepAlive();
+    keepAlive = every(3, () => { if (openScene) setForeground(openScene, true); });
+    log("FlankPane: window open (native view) for", bid);
+    return;
+  }
   const Container = cls("_UISceneLayerHostContainerView");
   if (!Container) { log("FlankPane: _UISceneLayerHostContainerView missing on this iOS"); return; }
   let container = null;
@@ -512,5 +558,5 @@ onSwitch(on => { enabled = !!on;
   log("FlankPane:", enabled ? "on" : "off"); });
 after(1, () => { if (enabled && pref("ball") !== false) safe("show corner", showCorner); });
 
-log("FlankPane 0.2.4 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.2.5 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
