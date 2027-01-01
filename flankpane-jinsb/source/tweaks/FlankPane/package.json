@@ -40,10 +40,16 @@
    ]
   },
   {
+   "key": "ball",
+   "title": "悬浮球（点开/关上次浮窗，可拖动）",
+   "kind": "switch",
+   "default": true
+  },
+  {
    "kind": "note",
    "title": "也可以长按桌面图标，在菜单里选「用浮窗打开」。拖动、缩放和关闭按钮需要 jinsb 的「Stay without jinsb」保持开启（默认开）。"
   }
  ],
  "section": "Windows",
- "version": "0.2.0"
+ "version": "0.2.1"
 }
