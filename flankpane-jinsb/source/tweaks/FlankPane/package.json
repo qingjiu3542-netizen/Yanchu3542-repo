@@ -17,13 +17,27 @@
    "title": "打开浮窗（用上面的 Bundle ID）"
   },
   {
-   "default": 72,
+   "default": 92,
    "key": "width",
    "kind": "slider",
-   "max": 95,
+   "max": 98,
    "min": 40,
    "step": 1,
    "title": "浮窗宽度（屏幕 %）"
+  },
+  {
+   "key": "aspect",
+   "title": "浮窗比例",
+   "kind": "choice",
+   "default": "16:9",
+   "options": [
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "1:1",
+    "跟随屏幕"
+   ]
   },
   {
    "kind": "note",
@@ -31,5 +45,5 @@
   }
  ],
  "section": "Windows",
- "version": "0.1.4"
+ "version": "0.1.5"
 }

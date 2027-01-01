@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.1.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.1.5) — floating app window on iOS 27, no jailbreak.
 // A from-scratch JavaScript reimplementation of the core of FlankPane 432 (iOS 16 RootHide):
 // one floating window, opened from an icon's long-press menu ("用浮窗打开") or from settings,
 // drag by the title bar, resize from the bottom-right corner, close with the ✕ button.
@@ -54,7 +54,7 @@ function screenSize() {
 }
 
 // ---- finding the app's FBScene ----
-// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.4 probed ivars with
+// v0.1.0 assumed allScenes exists (it does not on iOS 27). v0.1.5 probed ivars with
 // valueForKey:, which hangs the pump for 30 s when this script runs inside jinsb instead
 // of resident in SpringBoard (seen in the device log). So: no KVC, no calling methods
 // that may not exist. Instead capture FBScene objects as SpringBoard creates/updates
@@ -176,9 +176,12 @@ if (!Panel) log("FlankPane: newClass unavailable (script is running inside jinsb
 
 function defaultFrame() {
   const [sw, sh] = screenSize();
-  const pct = Math.min(95, Math.max(40, Number(pref("width")) || 72)) / 100;
-  const w = Math.round(sw * pct), h = Math.round(w * sh / sw) + BAR;
-  return [Math.round((sw - w) / 2), Math.round(sh * 0.16), w, Math.min(h, Math.round(sh * 0.82))];
+  const pct = Math.min(98, Math.max(40, Number(pref("width")) || 92)) / 100;
+  const w = Math.round(sw * pct);
+  const ratios = { "16:9": 9 / 16, "9:16": 16 / 9, "4:3": 3 / 4, "3:4": 4 / 3, "1:1": 1 };
+  const ratio = ratios[String(pref("aspect") || "16:9")];
+  const h = Math.round(w * (ratio || sh / sw)) + BAR;
+  return [Math.round((sw - w) / 2), Math.round(sh * 0.16), w, Math.min(h, Math.round(sh * 0.86))];
 }
 function layout() {
   if (!win || !frame) return;
@@ -425,5 +428,5 @@ onPrefs(() => {
 });
 onSwitch(on => { enabled = !!on; if (!enabled) closePane(); log("FlankPane:", enabled ? "on" : "off"); });
 
-log("FlankPane 0.1.4 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.1.5 loaded on", device.model, "iOS", device.system,
     Panel ? "(resident: drag/resize on)" : "(not resident: drag/resize off)");
