@@ -26,7 +26,7 @@
 // Notification banner pull-down (NotificationPullFloat, default on): hook
 // SBNotificationBannerDestination appear/disappear, read the bundle id from
 // the notification request's sectionIdentifier (native FPNCBundle route),
-// put a transparent capture strip over the banner's lower half in our own
+// put a transparent capture strip over the whole banner in our own
 // overlay window (raised above the banner only while it is up; attaching
 // pans to the banner view/superviews never received touches on device,
 // v0.7.0-v0.7.2 -- the touch layer is another window/system gesture).
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.4";
+const VERSION = "0.7.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -579,7 +579,7 @@ function build() {
   gesture("UITapGestureRecognizer", "fp-trigger", ui.trigger);
   gesture("UIPanGestureRecognizer", "fp-trigger-pan", ui.trigger);
 
-  // Notification pull capture strip: lower half of the banner, in our own
+  // Notification pull capture strip: whole banner, in our own
   // window. Black 0.012 (hit-testable in the pass-through window, invisible).
   ui.notifCapture = cls("UIView").alloc().initWithFrame_([0, 0, sw, 44]);
   ui.notifCapture.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.012));
@@ -1134,33 +1134,25 @@ function showNotifCapture(view) {
   if (!ui || !ui.notifCapture) return false;
   const [sw] = screenSize();
   const bf = bannerFrameInWindow(view);
-  // Lower half only: upper-half taps stay native (native hooks the system
-  // pan itself and blocks nothing). Fallback rect if geometry unreadable.
-  const strip = bf ? [bf[0], bf[1] + Math.round(bf[3] / 2), bf[2], Math.round(bf[3] / 2)]
-                   : [12, 64, sw - 24, 48];
+  // Whole banner (v0.7.5): lower-half-only strip was easy to miss, needing
+  // several pulls on device. Fallback rect if geometry unreadable.
+  const strip = bf ? bf : [12, 54, sw - 24, 84];
   ui.notifCapture.setFrame_(strip);
   ui.notifCapture.setHidden_(false); notifCaptureShown = true;
   ui.window.setHidden_(false);
   ui.window.setWindowLevel_(2500);      // above the banner window, only while up
   ui.window.bringSubviewToFront_(ui.notifCapture);
-  const token = ++notifCaptureToken, shownAt = Date.now();
-  const expire = () => { try {
-    if (token !== notifCaptureToken || !notifBanner) return;
-    const left = 6000 - (Date.now() - shownAt);
-    if (left > 250) { after(left / 1000, expire); return; }  // never early
-    notifBanner = null; hideNotifCapture("timeout");
-  } catch (e) { log("FlankPane capture timeout:", String(e)); } };
-  after(6, expire);
+  ++notifCaptureToken;
+  // No timeout (v0.7.5): strip stays until the banner disappears (disappear
+  // hook removes it) or the pull commits.
   log("FlankPane: notification capture strip", strip.join(","),
       bf ? "(banner " + bf.join(",") + ")" : "(fallback rect)", "level 2500");
   return true;
 }
 function onNotifTap() {
-  // A tap cannot be forwarded to the banner, so remove the strip at once:
-  // only this tap is lost, the next one reaches the banner natively.
-  log("FlankPane: notification capture tap; strip removed, tap banner again for native");
-  notifBanner = null;
-  hideNotifCapture("tap");
+  // Tap is ignored (v0.7.5): removing the strip on tap made the next pull
+  // miss. Strip stays for the pull; banner tap itself is lost while up.
+  log("FlankPane: notification capture tap ignored; pull down to float");
 }
 function onBannerAppear(destination, presentable) {
   if (pref("notificationPull") === false) return;
@@ -1264,6 +1256,9 @@ function onNotifPull(g) {
   if (state === 2) {
     if (Math.abs(y - notifPullLoggedDy) >= 12) { notifPullLoggedDy = y;
       log("FlankPane: notification pull changed dy", Math.round(y)); }
+    // Commit during changed (v0.7.5): waiting for release felt like several
+    // pulls on device. Same native rule, just earlier.
+    if (y > 0 && y > Math.abs(x) && y >= 24) commitNotifPull(x, y);
     return;
   }
   if (state !== 3 && state !== 4) {
@@ -1276,6 +1271,10 @@ function onNotifPull(g) {
   // mid-pull ours is cancelled, but a >= 24pt downward pull already happened
   // (upward dismissal has dy < 0 and never commits).
   if (!(y > 0 && y > Math.abs(x) && y >= 24)) return;
+  commitNotifPull(x, y);
+}
+function commitNotifPull(x, y) {
+  if (!notifBanner) return;
   const bid = notifBanner.bid, destination = notifBanner.destination,
         presentable = notifBanner.presentable;
   notifBanner = null;
