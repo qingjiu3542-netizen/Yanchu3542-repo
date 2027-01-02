@@ -5,12 +5,12 @@
   {
    "id": "com.yanchu.flankpane",
    "name": "FlankPane 浮窗",
-   "version": "1.4.9",
+   "version": "1.5.0",
    "author": "Yanchu",
    "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），9:16 浮窗不切形，打字时键盘系统正常全宽在屏幕底部、键盘正常全宽底部、聊天框贴键盘顶、窗内不避让、切换键位不弹。拖动缩放、最小化、窗口记忆。也可以长按桌面图标选「用浮窗打开」，通知横幅下拉直接开浮窗并带通知消息进对应聊天。旧版 jinsb（无常驻模式）也能完整使用。",
    "section": "Windows",
-   "file": "packages/com.yanchu.flankpane-1.4.9.json",
-   "sha256": "8b9933f315a0f9df1890660798c3d2a484f6faa844c79a78c2f15d5ea1fc76f9"
+   "file": "packages/com.yanchu.flankpane-1.5.0.json",
+   "sha256": "e106582ce892df30dadecc331973d8292b3f3bc950d657e712a3a54b14660577"
   }
  ]
 }
