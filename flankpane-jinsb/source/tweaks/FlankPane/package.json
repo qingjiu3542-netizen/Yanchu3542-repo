@@ -1,29 +1,22 @@
 {
  "author": "Yanchu",
- "description": "长按桌面图标选「用浮窗打开」，应用就开在悬浮窗里：拖标题栏移动，拖右下角缩放，点 ✕ 关闭。iOS 27 / jinsb 版，第一版单窗。",
+ "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），9:16 竖窗，拖动缩放、最小化、窗口记忆。也可以长按桌面图标选「用浮窗打开」。需要 jinsb 的「Stay without jinsb」保持开启。",
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
+ "section": "Windows",
+ "version": "0.3.0",
  "prefs": [
   {
-   "default": "com.apple.mobilesafari",
    "key": "bundleId",
+   "title": "应用 Bundle ID",
    "kind": "text",
-   "title": "应用 Bundle ID"
+   "default": "com.apple.mobilesafari"
   },
   {
-   "default": false,
    "key": "open",
+   "title": "打开浮窗（用上面的 Bundle ID）",
    "kind": "switch",
-   "title": "打开浮窗（用上面的 Bundle ID）"
-  },
-  {
-   "default": 92,
-   "key": "width",
-   "kind": "slider",
-   "max": 98,
-   "min": 40,
-   "step": 1,
-   "title": "浮窗宽度（屏幕 %）"
+   "default": false
   },
   {
    "key": "aspect",
@@ -40,16 +33,86 @@
    ]
   },
   {
-   "key": "ball",
-   "title": "右下角滑出应用列表",
+   "key": "width",
+   "title": "浮窗宽度（屏幕 %）",
+   "kind": "slider",
+   "default": 92,
+   "min": 40,
+   "max": 98,
+   "step": 1
+  },
+  {
+   "key": "trigger",
+   "title": "右侧触发条滑出侧栏",
    "kind": "switch",
    "default": true
   },
   {
+   "key": "triggerPosition",
+   "title": "触发条位置",
+   "kind": "choice",
+   "default": "右下角",
+   "options": [
+    "右下角",
+    "右侧中部"
+   ]
+  },
+  {
+   "key": "triggerLength",
+   "title": "触发条长度",
+   "kind": "slider",
+   "default": 76,
+   "min": 40,
+   "max": 160,
+   "step": 1
+  },
+  {
+   "key": "triggerThickness",
+   "title": "触发条厚度",
+   "kind": "slider",
+   "default": 12,
+   "min": 6,
+   "max": 24,
+   "step": 1
+  },
+  {
+   "key": "sidebarCount",
+   "title": "侧栏显示应用数",
+   "kind": "slider",
+   "default": 6,
+   "min": 1,
+   "max": 8,
+   "step": 1
+  },
+  {
+   "key": "sidebarOpacity",
+   "title": "侧栏透明度",
+   "kind": "slider",
+   "default": 0.4,
+   "min": 0.1,
+   "max": 1,
+   "step": 0.05
+  },
+  {
    "key": "apps",
-   "title": "列表应用 Bundle ID（逗号分隔，留空用最近使用）",
+   "title": "侧栏固定应用 Bundle ID（逗号分隔，留空用最近使用）",
    "kind": "text",
    "default": ""
+  },
+  {
+   "key": "remember",
+   "title": "记住窗口位置和大小",
+   "kind": "switch",
+   "default": true
+  },
+  {
+   "key": "cornerRadius",
+   "title": "浮窗圆角",
+   "kind": "slider",
+   "default": 32,
+   "min": 0,
+   "max": 60,
+   "step": 1
   },
   {
    "key": "recents",
@@ -58,10 +121,14 @@
    "default": ""
   },
   {
+   "key": "geometry",
+   "title": "窗口记忆（自动记录）",
+   "kind": "text",
+   "default": "{}"
+  },
+  {
    "kind": "note",
-   "title": "也可以长按桌面图标，在菜单里选「用浮窗打开」。拖动、缩放和关闭按钮需要 jinsb 的「Stay without jinsb」保持开启（默认开）。"
+   "title": "触发条、侧栏、拖动缩放、最小化和键盘需要常驻模式：jinsb Log 页签齿轮里「Stay without jinsb」保持开启（默认开），注入后日志应显示 resident。通知横幅下拉暂未接管，走系统原生。"
   }
- ],
- "section": "Windows",
- "version": "0.2.7"
+ ]
 }
