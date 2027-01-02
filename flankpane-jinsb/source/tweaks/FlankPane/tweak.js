@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.9) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.0) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.9";
+const VERSION = "0.9.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -67,6 +67,7 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
 let keyDownToken = 0, lastIgnoredKeyH = 0; // layout-switch freeze only (on 0.7.9 baseline)
+let appliedShift = 0, shiftAnimToken = 0; // shift currently on the view + sync-anim generation
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
@@ -299,8 +300,10 @@ function fitKeyboard(win, sync) {
   if (!layer) return;
   const values = [k, tx, ty];
   const sig = values.map(n => n.toFixed(2)).join("/");
-  if (!sync && sig === keysFit && keysLayer) return;  // steady dedupe only;
-  // a will-change fit always re-applies (fresh keyboard layer may lack it).
+  if (sig === keysFit && keysLayer === layer) return; // native same-state
+  // return: re-adding identical constant animations to the same layer on
+  // every repeat/layout-switch can flash the keyboard unfitted for a frame.
+  // A recreated keyboard window has a new layer, so it still re-fits.
   // No sync animation (Perez: 不用动画): constant fit like PullOver, the
   // system keyboard's own slide carries it, app syncs its input itself.
   keysFit = sig; keysValues = values;
@@ -360,7 +363,7 @@ function resetKeyboardState() {
   lastKeyUp = null; lastKeyH = 0; lastAvoid = -1;
   keyboardShowPending = false; keyboardHidePending = false;
   keyboardVisualGeneration++;          // invalidate any pending settle timer
-  keyDownToken++; lastIgnoredKeyH = 0;
+  keyDownToken++; lastIgnoredKeyH = 0; appliedShift = 0; shiftAnimToken++;
   keyFrameH = 0; keyEstimated = false; keyTop = null;
 }
 function host(bid, scene) {
@@ -466,13 +469,20 @@ function waitForScene(bid, id, attempt) {
 // issued during the sidebar slide and the chat box lagged (v0.8.3-0.8.6).
 // Layer animations touch only presentation, never model geometry, so
 // keyboard timing is untouched.
-function layerAnim(view, key, path, from, to, dur) {
+function layerAnim(view, key, path, from, to, dur, curve) {
   safe("layer anim", () => {
     const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
     a.call("setFromValue:", from); a.call("setToValue:", to);
     a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
     a.call("setFillMode:", "forwards");
-    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"));
+    // Native animates the viewport with the keyboard's own duration/curve
+    // ((curve&7)<<16); curve 7 is the keyboard curve, approximated by its
+    // cubic-bezier control points. Other curves map to the named functions.
+    let tf = curve === 7 && quiet(() => cls("CAMediaTimingFunction")
+      .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
+    if (!tf) tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:",
+      curve === 0 ? "easeInEaseOut" : curve === 1 ? "easeIn" :
+      curve === 3 ? "linear" : "easeOut"));
     if (tf) a.call("setTimingFunction:", tf);
     view.layer().call("addAnimation:forKey:", a, key);
   });
@@ -483,7 +493,7 @@ function clearLayerAnims(view, keys) {
 function animatePaneIn() {
   if (!ui) return;
   paneClosing = false;
-  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity", "fp.shift"]);
   ui.pane.setAlpha_(1);
   const token = ++paneAnimToken;
   layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
@@ -677,7 +687,7 @@ function layout() {
           "canvas", geo.canvasW + "x" + geo.canvasH,
           "scene frame", geo.sceneFrame.join(","),
           keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]);
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]); appliedShift = geo.shift;
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
   raiseAreas();
@@ -1001,6 +1011,21 @@ if (typeof every === "function") every(3, () => {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
     reassert("keep-alive");
+    // Keyboard backstop (native FPSceneOwnedKeyboardVisible recheck): if
+    // no source reported the transition, the keyboard window's own
+    // visibility is the truth -- drive the state machine from it.
+    if (hosted && frame && !paneClosing) {
+      const win = keyboardWindow(), [, sh] = screenSize();
+      const wf = win && quiet(() => win.frame());
+      const visible = !!win && quiet(() => win.isHidden()) !== true &&
+        (!Array.isArray(wf) || wf[1] < sh - 50);
+      // Down-direction only: the window can stay on-screen after a
+      // dismiss, so visible!=up; present/switcher own the up transition.
+      if (!visible && lastKeyUp === true) {
+        log("FlankPane: keyboard keep-alive: window gone, no down event -> restore");
+        keyboardAt("keepalive", false, [0, sh, screenSize()[0], 0]);
+      }
+    }
   } catch (e) { log("FlankPane keep-alive:", String(e)); }
 });
 hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
@@ -1514,8 +1539,30 @@ function parseFrame(v) {
 }
 function applyKeyboardShift() {
   if (!hosted || !hosted.view || !frame) return;
-  const geo = keyboardGeometry();
+  const geo = keyboardGeometry(), delta = appliedShift - geo.shift;
+  // Native setKeyboardVisible: same visible state returns before any
+  // geometry, so repeat/layout-switch events never restart the shift.
+  if (Math.abs(delta) < 0.01) return;
+  appliedShift = geo.shift;
   quiet(() => hosted.view.setCenter_([frame[2] / 2, frame[3] / 2 - geo.shift]));
+  // Sync with the keyboard slide (Perez): native animates the whole
+  // viewport layout with the keyboard duration/curve. Model centre is
+  // already at the target; a layer-only presentation offset on the pane
+  // travels delta -> 0 over the same duration/curve, so the chat box and
+  // keyboard move together instead of the shift jumping first. Same
+  // layer-only CABasicAnimation mechanism as the 0.7.9 pane motion --
+  // no beginAnimations/CASpring, layout() is never wrapped.
+  if (ui && ui.pane && Math.abs(delta) >= 0.5) {
+    const dur = lastKeyTiming.duration > 0.05 && lastKeyTiming.duration <= 1
+      ? lastKeyTiming.duration : 0.25;
+    const token = ++shiftAnimToken;
+    layerAnim(ui.pane, "fp.shift", "transform.translation.y", delta, 0,
+              dur, lastKeyTiming.curve);
+    after(dur + 0.05, () => { if (token === shiftAnimToken && ui)
+      clearLayerAnims(ui.pane, ["fp.shift"]); });
+    log("FlankPane: keyboard shift sync", Math.round(delta), "-> 0 over",
+        dur.toFixed(2) + "s curve", lastKeyTiming.curve);
+  }
 }
 function logAvoid() {
   const geo = keyboardGeometry();
@@ -1553,7 +1600,7 @@ function keyboardAt(source, up, rawFrame, timing) {
   // Freeze keyFrameH/shift, only re-fit the layer. Same-height repeats
   // keep exact 0.7.9 behaviour (re-apply fit+shift) below.
   if (up) keyDownToken++;   // any up cancels a pending zero-frame down
-  if (hosted && up && lastKeyUp === true && keyH !== keyFrameH) {
+  if (hosted && up && lastKeyUp === true && keyH !== keyFrameH && !(keyEstimated && real)) {
     keyDownToken++;
     if (keyH !== lastIgnoredKeyH) {
       lastIgnoredKeyH = keyH;
@@ -1586,7 +1633,8 @@ function keyboardAt(source, up, rawFrame, timing) {
     // Duplicate event: don't log/restart, but still re-apply fit+shift --
     // some apps only avoid once their input is up, and a swallowed repeat
     // left their chat box covered (WeChat avoided, others didn't).
-    if (up) { keyFrameH = keyH; if (!hosted.keyboard) lockKeyboard();
+    if (up) { keyFrameH = keyH; if (real) keyEstimated = false;
+              if (!hosted.keyboard) lockKeyboard();
               fitKeyboard(null, { up: true, keyH }); applyKeyboardShift(); }
     return;
   }
@@ -1648,8 +1696,18 @@ hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, 
 // The keyboard window may not exist when the lock is taken; fit it as it presents.
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
-       try {                            // fit as it presents, before orig settles it
-         if (hosted)
+       try {
+         if (hosted && lastKeyUp !== true) {
+           // Native hears UIKeyboardWillShow for EVERY app; JS pump cannot
+           // observe notifications, and switcher/arbiter only report some
+           // apps (device logs: WeChat yes, others never) -- those apps got
+           // no avoidance at all. The keyboard scene presenting is the one
+           // signal every app produces: enter the up state with an
+           // estimated height (shift error <1pt); a later real frame
+           // corrects it once. Already up: native same-state, fit only.
+           log("FlankPane: keyboard present without switcher up -> avoid (estimated)");
+           keyboardAt("present", true, null);
+         } else if (hosted)
            fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
              ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
              { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
