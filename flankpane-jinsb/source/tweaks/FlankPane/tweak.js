@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.6.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.0) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -23,10 +23,16 @@
 //     Center / Notification Center / CoverSheet, so the pane never covers them.
 // No valueForKey: probing, no global touch hooks, no fake handler objects.
 //
-// Not done in JS: notification banner pull-down (banners stay native), camera handoff
-// (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
+// Notification banner pull-down (NotificationPullFloat, default on): hook
+// SBNotificationBannerDestination appear/disappear, read the bundle id from
+// the notification request's sectionIdentifier (native FPNCBundle route),
+// attach a down-pan to the banner view; native commit rule -- downward-
+// dominant pan released at >= 24pt -- dismisses the banner and opens that
+// app in the pane. Anything unrecognised just logs; banners stay native.
+// Not done in JS: camera handoff (mediaserverd), Crane containers, true
+// multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.6";
+const VERSION = "0.7.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -52,6 +58,7 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // settle timers cannot restart/snap a
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
+let notifBanner = null;               // { bid, destination, presentable } while a banner is up
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -891,7 +898,8 @@ function onPan(g, kind) {
   }
 }
 function gestured(name, g) {
-  if (name === "fp-trigger") toggleSidebar();
+  if (name === "fp-notif-pull") onNotifPull(g);
+  else if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
   else if (name === "fp-area-top" || name === "fp-area-bottom") minimizePane();
   else if (name.indexOf("fp-pick-") === 0) {
@@ -993,6 +1001,93 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
          if (hosted && !updatingSettings) reassertSoon("scene-settings");
        } catch (e) { log("FlankPane scene-settings:", String(e)); }
        return r;
+     });
+
+// ---- notification banner pull-down (native NotificationPullFloat) ----
+// Native FPNotificationFloat: the system owns the banner and its gestures;
+// a downward-dominant pan (y > |x|) released at >= 24pt commits the pull
+// (FPNCActionScope / FPNCPanRelease), opening the notification's app in the
+// pane. Bundle id comes from the request's sectionIdentifier (FPNCBundle).
+// JS version: hook the banner destination's appear/disappear (class seen in
+// Notisland's log on this device, iOS 27), attach our own down-pan to the
+// banner view targeting the same SBCaptureHardwareButton instance, and on
+// commit dismiss the banner and openPane(bid). Every step is guarded: if
+// the bundle id or view cannot be read, we only log and the banner behaves
+// natively. Never valueForKey:, never lock anything to null.
+function notifBundleId(presentable) {
+  const vc = has(presentable, "notificationViewController")
+    ? quiet(() => presentable.notificationViewController()) : null;
+  const req = (vc && has(vc, "notificationRequest")
+    ? quiet(() => vc.notificationRequest()) : null) ||
+    (has(presentable, "notificationRequest")
+    ? quiet(() => presentable.notificationRequest()) : null);
+  const section = req && has(req, "sectionIdentifier")
+    ? quiet(() => req.sectionIdentifier()) : null;
+  const bid = section ? String(section) : "";
+  if (!bid || bid.length > 255 || bid.indexOf(".") < 0 ||
+      bid === "com.apple.springboard") return null;
+  return bid;
+}
+function bannerViewOf(presentable) {
+  const vc = has(presentable, "notificationViewController")
+    ? quiet(() => presentable.notificationViewController()) : null;
+  const view = (vc && has(vc, "view") ? quiet(() => vc.view()) : null) ||
+               (has(presentable, "view") ? quiet(() => presentable.view()) : null);
+  return view && has(view, "addGestureRecognizer_") ? view : null;
+}
+function onBannerAppear(destination, presentable) {
+  if (pref("notificationPull") === false) return;
+  const bid = notifBundleId(presentable);
+  if (!bid) { log("FlankPane: notification banner, no bundle id read; leaving native"); return; }
+  if (!build()) return;
+  const view = bannerViewOf(presentable);
+  notifBanner = { bid, destination, presentable };
+  log("FlankPane: notification banner", bid, view ? "(pull down to float)" : "(no banner view; log only)");
+  if (!view) return;
+  // One recognizer per banner view: skip if ours is already attached.
+  let attached = false;
+  const existing = has(view, "gestureRecognizers")
+    ? quiet(() => view.gestureRecognizers()) : null;
+  each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
+  if (attached) return;
+  const g = gesture("UIPanGestureRecognizer", "fp-notif-pull", view);
+  // Do not swallow the banner's own tap/swipe handling.
+  if (g && has(g, "setCancelsTouchesInView_")) quiet(() => g.setCancelsTouchesInView_(false));
+}
+function onNotifPull(g) {
+  const state = Number(quiet(() => g.state()));   // 3 ended, 4 cancelled, 5 failed
+  if (state !== 3) return;                        // commit on release only (native)
+  if (pref("notificationPull") === false || !notifBanner) return;
+  const view = has(g, "view") ? quiet(() => g.view()) : null;
+  const t = quiet(() => g.translationInView_(view)) || [0, 0];
+  const x = Number(t[0]) || 0, y = Number(t[1]) || 0;
+  // Native FPNCActionScope + FPNCPanRelease: downward-dominant, >= 24pt.
+  if (!(y > 0 && y > Math.abs(x) && y >= 24)) return;
+  const bid = notifBanner.bid, destination = notifBanner.destination,
+        presentable = notifBanner.presentable;
+  notifBanner = null;
+  log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
+  // Dismiss the banner first (native _dismissPresentable:withReason:
+  // animated:userInfo:), then open after a settle tick so presenter
+  // teardown/creation never share a turn with the banner animation.
+  if (destination && presentable && has(destination, "_dismissPresentable:withReason:animated:userInfo:"))
+    quiet(() => destination.call("_dismissPresentable:withReason:animated:userInfo:",
+                                 presentable, null, 1, null));
+  hideSidebar();
+  after(0.15, () => { try { openPane(bid); }
+                      catch (e) { log("FlankPane notif open:", String(e)); } });
+}
+hook("SBNotificationBannerDestination", "presentableDidAppearAsBanner:",
+     (self, orig, presentable) => {
+       orig(presentable);
+       try { onBannerAppear(self, presentable); }
+       catch (e) { log("FlankPane banner appear:", String(e)); }
+     });
+hook("SBNotificationBannerDestination", "presentableDidDisappearAsBanner:withReason:",
+     (self, orig, presentable, reason) => {
+       orig(presentable, reason);
+       try { if (notifBanner && notifBanner.presentable === presentable) notifBanner = null; }
+       catch (e) { log("FlankPane banner disappear:", String(e)); }
      });
 // Control Center / Notification Center coming up: the pane window (level 100)
 // is already below them, so it stays open underneath and is still there when
