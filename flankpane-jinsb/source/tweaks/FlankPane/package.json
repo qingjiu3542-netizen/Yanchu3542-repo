@@ -1,10 +1,10 @@
 {
  "author": "Yanchu",
- "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），9:16 竖窗，拖动缩放、最小化、窗口记忆，键盘可用。也可以长按桌面图标选「用浮窗打开」，通知横幅下拉直接开浮窗并带通知消息进对应聊天。旧版 jinsb（无常驻模式）也能完整使用。",
+ "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），屏幕比例浮窗（PullOver 系统接管键盘：全屏画布等比缩小，输入框由系统/app 自己避让，不遮挡不弹跳），拖动缩放、最小化、窗口记忆。也可以长按桌面图标选「用浮窗打开」，通知横幅下拉直接开浮窗并带通知消息进对应聊天。旧版 jinsb（无常驻模式）也能完整使用。",
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "1.0.1",
+ "version": "1.1.0",
  "prefs": [
   {
    "key": "bundleId",
@@ -19,24 +19,10 @@
    "default": false
   },
   {
-   "key": "aspect",
-   "title": "浮窗比例",
-   "kind": "choice",
-   "default": "9:16",
-   "options": [
-    "9:16",
-    "16:9",
-    "4:3",
-    "3:4",
-    "1:1",
-    "跟随屏幕"
-   ]
-  },
-  {
    "key": "width",
-   "title": "浮窗宽度（屏幕 %）",
+   "title": "浮窗宽度（屏幕 %，PullOver式等比缩小）",
    "kind": "slider",
-   "default": 92,
+   "default": 88,
    "min": 40,
    "max": 98,
    "step": 1
