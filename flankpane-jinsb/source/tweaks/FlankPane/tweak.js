@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.5";
+const VERSION = "1.5.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -948,7 +948,7 @@ function build() {
   quiet(() => backdropTap.setDelaysTouchesEnded_(false));
   ui.sidebar = cls("UIView").alloc().initWithFrame_([0, 0, 64, 100]);
   ui.sidebar.setClipsToBounds_(true);
-  ui.sidebar.layer().setCornerRadius_(22);
+  ui.sidebar.layer().setCornerRadius_(32);   // capsule, system liquid glass rail
   ui.sidebar.setHidden_(true);
   win.addSubview_(ui.sidebar);
 
@@ -1150,14 +1150,14 @@ function showSidebar() {
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
-  // Liquid Glass (iOS 26+ UIGlassEffect, regular style 0, interactive):
-  // guarded class/selector probe, any failure falls back to the native
-  // systemMaterial blur below. Glass alpha stays 1 (Apple: alpha < 1 on
-  // an effect view forces an offscreen pass and dulls the material).
+  // System Liquid Glass like App Library (UIGlassEffect clear style 1,
+  // interactive, capsule radius 32 = rail width/2): guarded probe, any
+  // failure falls back to systemMaterial blur. Alpha stays 1 (alpha < 1
+  // on an effect view forces an offscreen pass and dulls the material).
   let blur = quiet(() => {
     const ge = cls("UIGlassEffect");
     if (!ge || !has(ge, "effectWithStyle:")) return null;
-    const effect = ge.call("effectWithStyle:", 0);
+    const effect = ge.call("effectWithStyle:", 1);   // clear, system App Library look
     if (!effect) return null;
     quiet(() => effect.setInteractive_(true));
     return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
@@ -1167,11 +1167,11 @@ function showSidebar() {
     cls("UIBlurEffect").call("effectWithStyle:", 8)));   // systemMaterial-ish fallback
   if (blur) {
     blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : opacity);
-    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(22);
+    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
     blur.setUserInteractionEnabled_(false);
     ui.sidebar.addSubview_(blur);
     ui.sidebar.setBackgroundColor_(color("clearColor"));
-    log("FlankPane: sidebar material", liquid ? "liquid glass (UIGlassEffect)" : "blur fallback");
+    log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
   } else {
     ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
   }
