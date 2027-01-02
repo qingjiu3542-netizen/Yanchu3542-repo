@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.7) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.8) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,7 +22,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.7";
+const VERSION = "0.3.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -136,11 +136,34 @@ function sceneOf(bid) {
 }
 // null while the app has no process yet. Locking the keyboard to nothing ends SpringBoard.
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
-function sceneTargetH() {
+// Keyboard avoidance, native FlankPane principle: in the native tweak the
+// app lives on a fixed logical canvas (414x736) and the system owns keyboard
+// geometry inside that canvas, so the app's own avoidance is exact; the host
+// only relayouts the viewport (FP385 extends the drawing area vertically,
+// bottom-aligned, in landscape). Here the scene is sw wide but only
+// sceneH = sw*paneH/paneW tall (715 on a 402x874 phone with a 281x500 pane),
+// while the keyboard frame is full-screen (keyH ~336 at y 538..874). The app
+// therefore only sees overlap = sceneH - (sh - keyH) = 177 of the 336 and
+// lifts its input by just that much in scene points -- avoidance, but not
+// enough. Fix like FP385: extend the scene height by the full keyboard
+// height in scene points (extra = keyH, since scene width = screen width),
+// so the app's overlap becomes the whole keyboard and its own lift is exact.
+// The fitted keyboard is keyH*k tall on screen (k = paneW/sw); the extended
+// view is paneH + keyH*k tall displayed, so shifting it up by keyH*k puts
+// the app's lifted input bottom exactly on the fitted keyboard's top edge.
+// shift is capped at 75% of pane height; extra follows the capped shift so
+// the arithmetic stays exact.
+function keyboardGeometry() {
   const [sw, sh] = screenSize();
-  return frame ? Math.round(sw * frame[3] / frame[2]) : sh;
+  if (!frame) return { keyH: 0, k: 1, shift: 0, extra: 0, base: sh, sceneH: sh };
+  const base = Math.round(sw * frame[3] / frame[2]);
+  const k = frame[2] / sw;
+  const shift = Math.min(keyFrameH * k, frame[3] * 0.75);
+  const extra = k > 0 ? Math.round(shift / k) : 0;
+  return { keyH: keyFrameH, k, shift, extra, base, sceneH: base + extra };
 }
-function setForeground(scene, value) {
+function sceneTargetH() { return keyboardGeometry().sceneH; }
+function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
     const [sw, sh] = screenSize();
@@ -151,7 +174,7 @@ function setForeground(scene, value) {
     const frameOk = !curFrame || (Math.round(curFrame[0]) === 0 && Math.round(curFrame[1]) === 0 &&
                     Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH);
     if (curFg === !!value && frameOk && (!value || !curOccluded)) return;
-    if (value && hosted && scene === hosted.scene)
+    if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "frame",
           curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
           "occluded", curOccluded, ") -> fg true frame 0,0," + sw + "," + sceneH);
@@ -172,10 +195,10 @@ function setForeground(scene, value) {
 // closed, home, switcher) and after resizes. Reassert everything we own:
 // scene settings (written only when drifted), view attachment/bounds/transform
 // via layout(), keyboard lock + fit. Quiet when nothing drifted.
-function reassert(reason) {
+function reassert(reason, quietLog) {
   if (!hosted || minimizedBid || !frame || !ui) return;
   safe("reassert " + reason, () => {
-    setForeground(hosted.scene, true);
+    setForeground(hosted.scene, true, quietLog);
     if (hosted.view) {
       if (!quiet(() => hosted.view.superview())) {
         log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
@@ -466,17 +489,17 @@ function layout() {
   ui.closeBtn.setFrame_([w / 2 + PILL_W / 2 + 6, 2, BTN, BTN]);
   ui.grip.setFrame_([w - 30, h - 30, 30, 30]);
   if (hosted && hosted.view) {
-    const cw = w, ch = h, sceneH = Math.round(sw * ch / cw), k = cw / sw;
+    const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
-    hosted.view.setBounds_([0, 0, sw, sceneH]);
-    // Keyboard avoidance: the app cannot see the scaled-in keyboard, so lift
-    // the content by the keyboard's height inside the pane (top crops away,
-    // the chat input ends up above the keyboard). layout() owns the shift,
-    // so reassert/resize/drag never fight it.
-    const shift = Math.min(keyFrameH * cw / sw, ch * 0.6);
-    if (Math.round(shift) !== lastShift) { lastShift = Math.round(shift);
-      log("FlankPane: keyboard shift", lastShift, keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2 - shift]);
+    hosted.view.setBounds_([0, 0, sw, geo.sceneH]);
+    // Extended scene (see keyboardGeometry): displayed view height is
+    // ch + shift; top-align then lift by shift => centre ch/2 - shift/2.
+    // layout() owns this, so reassert/resize/drag never fight it.
+    if (Math.round(geo.shift) !== lastShift) { lastShift = Math.round(geo.shift);
+      log("FlankPane: keyboard shift", lastShift, "keyH", Math.round(geo.keyH),
+          "scale", geo.k.toFixed(3), "sceneH", geo.base, "->", geo.sceneH,
+          keyEstimated ? "(estimated height)" : ""); }
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift / 2]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
 }
@@ -583,6 +606,7 @@ function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
   setPillButtons(false);
   keyFrameH = 0;
+  if (hosted) setForeground(hosted.scene, true, true);
   saveFrame();
   minimizedBid = openBid;
   endKeyboard();
@@ -728,7 +752,7 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
 });
 // Keyboard up/down from two sources (PullOver-proved): the arbiter is told about
-// every app's keyboard, the switcher gets a frame for some. v0.3.7 heard neither
+// every app's keyboard, the switcher gets a frame for some. v0.3.8 heard neither
 // on device (no log at all), so every event logs and frame parsing accepts the
 // shapes the pump may hand back (array, {x,y,width,height}, NSValue, origin/size).
 function parseFrame(v) {
@@ -753,10 +777,10 @@ function keyboardAt(source, up, rawFrame) {
     keyFrameH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
-    layout(); fitKeyboard();
+    reassert("keyboard-up", true);   // writes extended sceneH + layout + fit
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    layout();
+    reassert("keyboard-down", true); // restores base sceneH + layout
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
 }
