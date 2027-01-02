@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.7";
+const VERSION = "1.3.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -76,7 +76,7 @@ let keyboardShowPending = false, keyboardHidePending = false; // native pending 
 let keyDownToken = 0, lastIgnoredKeyH = 0; // layout-switch freeze only (on 0.7.9 baseline)
 let keyboardFull = false, frame9 = null, kbShapeToken = 0; // typing: literal full-screen pane; frame9 = saved 9:16 frame
 let kbTransitioning = false, kbHandoffFrom = null, keysFitToken = 0; // shape handoff in flight
-let exactKeyWin = null;               // didPresent exact independent keyboard window (down check)
+let exactKeyWin = null, appliedShift = 0;               // didPresent exact independent keyboard window (down check)
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
@@ -116,7 +116,7 @@ function aspectRatio() {              // Perez's pane: strict 9:16 viewport.
 }
 function paneRatio() {                // typing: screen ratio (PullOver takeover)
   const [sw, sh] = screenSize();
-  return keyboardFull ? sh / sw : aspectRatio();
+  return aspectRatio();
 }
 function typingFrame(f) {             // Perez: typing = literal full screen
   const [sw, sh] = screenSize();      // v1.3.0 kept pane width (screen ratio
@@ -149,7 +149,7 @@ function saveFrame() {
   safe("geometry save", () => {
     const all = JSON.parse(String(pref("geometry") || "{}")) || {};
     // Geometry memory is the normal 9:16 frame, never the typing shape.
-    all[openBid] = (keyboardFull ? (frame9 || frame9FromTyping(frame)) : frame)
+    all[openBid] = frame
       .map(n => Math.round(n));
     if (typeof setPref === "function") setPref("geometry", JSON.stringify(all));
   });
@@ -218,8 +218,6 @@ function canvasGeometry() {
   // Perez: typing switches to PullOver's takeover -- full-screen canvas,
   // screen-ratio pane, same app/keyboard scale, zero shift. Keyboard
   // down switches back to the native 9:16 canvas below.
-  if (keyboardFull) return { sw, sh, canvasW: sw, canvasH: sh, sceneW: sw,
-                             sceneX: 0, sceneY: 0 };
   // Native FPFixedCanvas (FPPresentation.h): preserve the NATIVE short
   // edge, relayout the long edge; FPUnified414Allowed only permits the
   // 414x736 canvas when the display short edge is >=414. JS forced 414
@@ -252,13 +250,19 @@ function keyboardGeometry() {
   const kf = k;  // native/PullOver: keyboard layer SAME scale as host view
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  // Zero shift in both shapes: typing uses the full-screen canvas, so
-  // the app receives the ordinary full-screen keyboard frame and lifts
-  // its own input by keyH; displayed lift keyH*k equals fitted keyboard
-  // height keyH*kf (kf=k). No compensation, nothing to bounce on layout
-  // switches. Keyboard down: 9:16 canvas, shift likewise 0.
-  const shift = 0;
-  return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
+  // v1.3.8 (Perez): pane stays 9:16, keyboard is an independent scene
+  // fitted OUTSIDE/below the pane (top at pane bottom, clamped to the
+  // screen bottom). iOS 27 does not dock to the derived canvas, so the
+  // app lifts its input against the full-screen reference; hosted
+  // content (only) shifts up by the exact reference difference
+  // (sh-canvasH)*k, plus any pane-bottom/kbTop overlap when clamped,
+  // landing the input bar exactly on the fitted keyboard top.
+  const paneBottom = frame ? frame[1] + frame[3] : c.sh;
+  const kbBottom = keyFrameH ? Math.min(c.sh, paneBottom + keyFrameH * k) : paneBottom;
+  const kbTop = kbBottom - keyFrameH * k;
+  const shift = keyFrameH
+    ? (c.sh - c.canvasH) * k + Math.max(0, paneBottom - kbTop) : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, overlap, kbTop, kbBottom,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -273,7 +277,6 @@ function applyDisplayOverride(copy, current) {
   // bounds) is not what PullOver writes, and WeChat's input bar did
   // not lift against it -- restore the original while typing, derive
   // again back in 9:16.
-  if (keyboardFull) { restoreDisplay(copy, false); return; }
   const original = quiet(() => current.displayConfiguration());
   // Native derives from UIScreen.mainScreen (systemHostMode), not from
   // the scene's own (possibly already-derived) configuration.
@@ -473,7 +476,10 @@ function fitKeyboard(win, sync, force) {
   if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
   const k = keyboardGeometry().kf;  // PullOver: SAME scale as presentation view
   const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
-  const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
+  const fitKeyH = (sync && sync.keyH) || keyFrameH || lastKeyH;
+  const kbBottom = fitKeyH
+    ? Math.min(sh, frame[1] + frame[3] + fitKeyH * k) : frame[1] + frame[3];
+  const ty = kbBottom - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
   if (!layer) return;
   const values = [k, tx, ty];
@@ -584,8 +590,7 @@ function resetKeyboardState() {
   keyboardShowPending = false; keyboardHidePending = false;
   keyboardVisualGeneration++;          // invalidate any pending settle timer
   keyDownToken++; lastIgnoredKeyH = 0;
-  if (keyboardFull && frame9) frame = frame9;
-  keyboardFull = false; frame9 = null; kbShapeToken++; kbTransitioning = false; kbHandoffFrom = null; keysFitToken++;
+  keyboardFull = false; frame9 = null; kbShapeToken++; kbTransitioning = false; kbHandoffFrom = null; keysFitToken++; appliedShift = 0;
   keyFrameH = 0; keyEstimated = false; keyTop = null; exactKeyWin = null;
 }
 function host(bid, scene) {
@@ -901,7 +906,7 @@ function layout() {
   // applied keyboard shift or hosted app changing still lays out.
   const geo0 = keyboardGeometry();
   const sig = frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
-              "|" + (keyboardFull ? "typing" : "9:16") + "|" +
+              "|shift" + Math.round(geo0.shift) + "|" +
               (hosted ? hosted.bid : "");
   if (sig === lastLayoutSig) {
     // The system can reset the presentation view's bounds/centre after
@@ -915,7 +920,8 @@ function layout() {
     const bOk = !Array.isArray(b) ||
       (Math.round(b[2]) === geo0.canvasW && Math.round(b[3]) === geo0.canvasH);
     const cOk = !Array.isArray(c) ||
-      (Math.abs(c[0] - frame[2] / 2) < 1 && Math.abs(c[1] - frame[3] / 2) < 1);
+      (Math.abs(c[0] - frame[2] / 2) < 1 &&
+       Math.abs(c[1] - (frame[3] / 2 - geo0.shift)) < 1);
     if (bOk && cOk) return;
     log("FlankPane: hosted geometry drifted bounds",
         Array.isArray(b) ? b.map(n => Math.round(n)).join(",") : "?",
@@ -943,7 +949,7 @@ function layout() {
           "canvas", geo.canvasW + "x" + geo.canvasH,
           "scene frame", geo.sceneFrame.join(","),
           keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2]);   // zero shift, both shapes
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]); // content only; pane never moves
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
   // Movable pane: keyboard left/bottom must follow
@@ -1273,7 +1279,7 @@ if (typeof every === "function") every(3, () => {
     // keyboard window (didPresent) is hidden/off-screen at a keep-alive
     // tick while we are in typing shape, that is a dismissal -- restore
     // 9:16. Lookup-stale inference stays banned (v1.2.1).
-    if (hosted && keyboardFull && lastKeyUp === true &&
+    if (hosted && lastKeyUp === true &&
         exactKeyboardVisible() === false) {
       log("FlankPane: keyboard exact window hidden -> down (restore 9:16)");
       const [, sh2] = screenSize();
@@ -1817,90 +1823,43 @@ function parseFrame(v) {
   }
   return null;
 }
-function setKeyboardFull(on, sync, keyWin) {
-  // Real up/down only (layout switches and zero-frame downs never reach
-  // here): switch canvas + pane ratio together, before orig where the
-  // caller is a will-phase hook, so the app gets the full-screen
-  // keyboard frame against a full-screen scene and lifts its input
-  // itself (PullOver takeover, zero shift). Same state is a no-op.
-  if (!hosted || !frame || keyboardFull === !!on) return false;
-  const oldFrame = frame.slice();
+function applyKeyboardOutside(on, sync, keyWin) {
+  // v1.3.8: no shape handoff at all. Pane/canvas stay 9:16; only the
+  // hosted content shifts (model centre, fp.shift presentation sync on
+  // the hosted layer -- never the pane) and the independent keyboard
+  // window fits below the pane. Layout switches freeze keyFrameH, so
+  // shift/fit are unchanged and nothing bounces.
+  if (!hosted || !frame) return false;
+  const oldShift = appliedShift;
   const oldKeys = keysValues ? keysValues.slice() : null;
-  if (on) { frame9 = frame.slice(); frame = typingFrame(frame); }
-  else frame = frame9 || frame9FromTyping(frame);
-  keyboardFull = !!on;
-  if (!on) frame9 = null;
-  displayOverrideLogged = false;      // log the new reference bounds
+  const geo = keyboardGeometry();
+  if (Math.abs(geo.shift - oldShift) < 0.5) {
+    fitKeyboard(keyWin, { up: !!on, keyH: (sync && sync.keyH) || keyFrameH }, !!keyWin);
+    return true;   // duplicate/layout-switch: shape+shift frozen, fit only
+  }
   lastLayoutSig = "";
+  layout();
+  appliedShift = geo.shift;
   const dur = sync && sync.duration > 0.05 && sync.duration <= 1
     ? sync.duration : (lastKeyTiming.duration > 0.05 &&
       lastKeyTiming.duration <= 1 ? lastKeyTiming.duration : 0.25);
   const curve = sync && sync.curve ? sync.curve : lastKeyTiming.curve;
-  const token = ++kbShapeToken;
-  kbTransitioning = true; kbHandoffFrom = oldKeys;
-  setForeground(hosted.scene, true);  // scene frame + display follow
-  layout();                           // pane, hosted bounds/centre/scale, areas
-  // Force the app's full-screen relayout NOW, before the keyboard
-  // presents (will-phase / didPresent pre-switch callers run us before
-  // orig): the 1pt toggle here makes Douyin recompute its sheet, and
-  // WeChat then computes its input lift once, against the final frame.
-  if (on) forceSceneRelayout(true);
-  // Handoff morph (v1.3.2): model geometry is final, presentation
-  // interpolates the WHOLE rect -- scale.x AND scale.y AND centre
-  // translation -- from the old pane rect to the new one over the
-  // keyboard's own duration/curve. v1.3.1 animated scale.y only, so
-  // width/centre/corner jumped instantly (交接不好). Corner radius and
-  // shadow morph too (full screen = square, no shadow), areas fade in
-  // at their new edges instead of jumping, and the keyboard fit
-  // animates old->new values on the same timing, then settles to the
-  // PullOver constant. Layer-only throughout; layout never wrapped.
-  if (ui && ui.pane) {
-    const radius = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
-    const morph = [
-      ["fp.kbshape.x", "transform.scale.x", oldFrame[2] / frame[2], 1],
-      ["fp.kbshape.y", "transform.scale.y", oldFrame[3] / frame[3], 1],
-      ["fp.kbshape.tx", "transform.translation.x",
-       (oldFrame[0] + oldFrame[2] / 2) - (frame[0] + frame[2] / 2), 0],
-      ["fp.kbshape.ty", "transform.translation.y",
-       (oldFrame[1] + oldFrame[3] / 2) - (frame[1] + frame[3] / 2), 0],
-      ["fp.kbshape.corner", "cornerRadius", on ? radius : 0, on ? 0 : radius],
-      ["fp.kbshape.shadow", "shadowOpacity", on ? 0.35 : 0, on ? 0 : 0.35],
-    ];
-    morph.forEach(([key, path, from, to]) =>
-      layerAnim(ui.pane, key, path, from, to, dur, curve));
-    // Pin hosted presentation scale at the new k for the transition so
-    // layout's identity->bounds->centre->scale sequence never renders an
-    // unscaled intermediate; pane morph x newK starts exactly at oldK.
-    if (hosted.view) layerAnim(hosted.view, "fp.kbhost", "transform.scale",
-      keyboardGeometry().k, keyboardGeometry().k, dur, curve);
-    [ui.areaTop, ui.areaBottom].forEach((a, i) => {
-      if (a) layerAnim(a, "fp.kbarea" + i, "opacity", 0, 1, dur, curve);
+  if (hosted.view && Math.abs(geo.shift - oldShift) > 0.5) {
+    layerAnim(hosted.view, "fp.shift", "transform.translation.y",
+              geo.shift - oldShift, 0, dur, curve);
+    const token = ++kbShapeToken;
+    after(dur + 0.05, () => {
+      if (token === kbShapeToken && hosted && hosted.view)
+        clearLayerAnims(hosted.view, ["fp.shift"]);
     });
   }
-  fitKeyboard(keyWin, { duration: dur, curve, transition: true, from: oldKeys }, true);
-  after(dur + 0.05, () => {
-    if (token !== kbShapeToken) return;
-    kbTransitioning = false; kbHandoffFrom = null;
-    if (ui && ui.pane) clearLayerAnims(ui.pane,
-      ["fp.kbshape.x", "fp.kbshape.y", "fp.kbshape.tx", "fp.kbshape.ty",
-       "fp.kbshape.corner", "fp.kbshape.shadow"]);
-    if (hosted && hosted.view) clearLayerAnims(hosted.view, ["fp.kbhost"]);
-    if (ui) [ui.areaTop, ui.areaBottom].forEach((a, i) => {
-      if (a) clearLayerAnims(a, ["fp.kbarea" + i]); });
-    // WeChat avoidance: apps that computed their input lift against the
-    // 9:16 canvas (didPresent path) need one settled reassert against
-    // the final scene + constant keyboard fit to lift against the
-    // full-screen reference. No-op when nothing drifted.
-    if (hosted && frame) { forceSceneRelayout(false);
-      lastLayoutSig = ""; layout();   // bounds/centre/scale reassert, final canvas
-      fitKeyboard(null, null, true);
-      log("FlankPane: keyboard handoff settled", on ? "full-screen" : "9:16"); }
-  });
-  const c = canvasGeometry();
-  log("FlankPane: keyboard", on ? "typing full-screen takeover" : "back to 9:16",
-      "canvas", c.canvasW + "x" + c.canvasH,
-      "pane", frame.map(n => Math.round(n)).join(","), "shift 0",
-      "handoff", dur.toFixed(2) + "s curve", curve);
+  fitKeyboard(keyWin, { duration: dur, curve, transition: true,
+    from: oldKeys, keyH: (sync && sync.keyH) || keyFrameH }, true);
+  log("FlankPane: keyboard", on ? "outside pane below" : "hidden, back to 9:16",
+      "canvas", geo.canvasW + "x" + geo.canvasH,
+      "pane", frame.map(n => Math.round(n)).join(","),
+      "shift", Math.round(geo.shift), "kbTop", Math.round(geo.kbTop),
+      "sync", dur.toFixed(2) + "s curve", curve);
   return true;
 }
 function logAvoid() {
@@ -1947,7 +1906,7 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
           "ignored (keeping", Math.round(keyFrameH) + ", full-screen shape frozen)");
     }
     if (!hosted.keyboard) lockKeyboard();
-    if (!keyboardFull) setKeyboardFull(true, null, keyWin);
+    applyKeyboardOutside(true, null, keyWin);
     fitKeyboard(keyWin, { up: true, keyH: keyFrameH }, !!keyWin);
     return;
   }
@@ -1982,7 +1941,7 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
     // shape + re-fit -- some apps only avoid once their input is up.
     if (up) { keyFrameH = keyH; if (real) keyEstimated = false;
               if (!hosted.keyboard) lockKeyboard();
-              if (!keyboardFull) setKeyboardFull(true, null, keyWin);
+              applyKeyboardOutside(true, null, keyWin);
               fitKeyboard(keyWin, { up: true, keyH }, !!keyWin); }
     return;
   }
@@ -2003,12 +1962,12 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
     // screen-ratio pane + same-scale keyboard fit are in place when the
     // system presents the keyboard, so the app lifts its input itself.
     if (!hosted.keyboard) lockKeyboard();
-    setKeyboardFull(true, sync, keyWin);
+    applyKeyboardOutside(true, sync, keyWin);
     fitKeyboard(keyWin, sync, !!keyWin);
     logAvoid();
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    setKeyboardFull(false, sync); // back to 9:16 canvas + pane
+    applyKeyboardOutside(false, sync); // content back, pane never moved
     fitKeyboard(null, sync);   // stay fitted while it slides away
     logAvoid();
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
@@ -2072,8 +2031,8 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
            // in-flight morph fit on the same layer; a new exact layer
            // transitions from the pre-shape values).
            fitKeyboard(keyWin, { duration: lastKeyTiming.duration,
-             curve: lastKeyTiming.curve, transition: kbTransitioning,
-             from: kbHandoffFrom }, true);
+             curve: lastKeyTiming.curve, transition: true,
+             from: keysValues, keyH: keyFrameH }, true);
          } else if (hosted)
            fitKeyboard(keyWin,
              { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
@@ -2175,7 +2134,7 @@ onPrefs(() => {
   if (shape !== lastShape) {
     lastShape = shape;
     if (openBid) { const f = defaultFrame();
-      frame = keyboardFull ? typingFrame(f) : f; layout(); saveFrame(); }
+      frame = f; layout(); saveFrame(); }
   }
   safe("trigger pref", () => {
     if (!build()) return;
@@ -2199,4 +2158,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard independent scene (PullOver present-first exact window), 9:16 normally, typing full-screen takeover, zero shift, layout-switch frozen" + ")");
+    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard independent outside pane below, layout-switch frozen" + ")");
