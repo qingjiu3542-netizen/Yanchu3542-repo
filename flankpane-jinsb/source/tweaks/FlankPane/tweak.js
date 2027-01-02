@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.21";
+const VERSION = "1.6.22";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1161,14 +1161,19 @@ function build() {
   win.setFrame_([0, 0, pw, ph]);
   // Native FPWindow root view: logical bounds + quarter-turn rotation
   // follows the foreground orientation; everything lives under it.
-  ui.root = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
+  // Root must be a pass-through view, not a plain UIView: a full-screen
+  // clear UIView in the pass-through window swallows every touch that
+  // misses a subview (desktop paging dead, Perez) and, with its layer
+  // marked hitTestsAsOpaque=false, window-server picking can discard
+  // the whole subtree before UIKit sees it (native FPEdgeHandle note:
+  // mark ONLY the trigger layer). SBFTouchPassThroughView is the proven
+  // container (PullOver slider): only subviews hit, the rest falls
+  // through to the desktop/app. v1.6.19 also added root to ITSELF
+  // instead of the window; keep it on the window.
+  ui.root = quiet(() => cls("SBFTouchPassThroughView").alloc()
+    .initWithFrame_([0, 0, sw, sh])) ||
+    cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
   ui.root.setBackgroundColor_(color("clearColor"));
-  // Root itself must stay touch-transparent (only subviews hit); the
-  // trigger/areas opt back in via hitTestsAsOpaque. v1.6.19 added root
-  // to ITSELF instead of the window, so the whole overlay (trigger
-  // included) was never in the window and nothing could be swiped out.
-  quiet(() => { const l = ui.root.layer();
-    if (l && has(l, "setHitTestsAsOpaque:")) l.setHitTestsAsOpaque_(false); });
   win.addSubview_(ui.root);
   win.setWindowLevel_(100);                        // native FPOverlay level: above apps,
                                                    // below CC/NC/CoverSheet (keyboard is its
@@ -2006,6 +2011,49 @@ function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); 
 // blur at SidebarOpacity (0.4), 44pt icons at x=10 on 60pt rows, icon corner
 // 13 with a white .38 border, dim backdrop (0.10) tap-outside closes, no
 // auto-hide. Springs in from tucked +80 over .42s.
+// Sidebar liquid glass (Perez: only the opacity SETTING was deleted,
+// never the glass itself): UIGlassEffect clear + interactive, capsule
+// radius 32, alpha 1; systemMaterial blur fallback at native 0.4.
+// Tracked on ui.sidebarGlass so a reused rail can re-assert it --
+// a stale/missing effect view reads as "glass deleted" on device.
+function makeSidebarGlass(w, h) {
+  let blur = quiet(() => {
+    const ge = cls("UIGlassEffect");
+    if (!ge || !has(ge, "effectWithStyle:")) return null;
+    const effect = ge.call("effectWithStyle:", 1);
+    if (!effect) return null;
+    quiet(() => effect.setInteractive_(true));
+    return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
+  });
+  const liquid = !!blur;
+  if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
+    cls("UIBlurEffect").call("effectWithStyle:", 8)));
+  ui.sidebarGlass = blur || null;
+  ui.sidebarLiquid = liquid;
+  if (blur) {
+    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : 0.4);
+    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
+    blur.setUserInteractionEnabled_(false);
+    ui.sidebar.addSubview_(blur);
+    quiet(() => ui.sidebar.sendSubviewToBack_(blur));
+    ui.sidebar.setBackgroundColor_(color("clearColor"));
+    log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
+  } else {
+    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.75));
+  }
+  return blur;
+}
+function ensureSidebarGlass(w, h) {
+  const blur = ui.sidebarGlass;
+  if (!blur) { makeSidebarGlass(w, h); return; }
+  blur.setFrame_([0, 0, w, h]);
+  blur.setAlpha_(ui.sidebarLiquid ? 1 : 0.4);
+  blur.setClipsToBounds_(true);
+  blur.layer().setCornerRadius_(ui.sidebarLiquid ? 32 : 22);
+  blur.setUserInteractionEnabled_(false);
+  quiet(() => ui.sidebar.sendSubviewToBack_(blur));
+  ui.sidebar.setBackgroundColor_(color("clearColor"));
+}
 function showSidebar(inPlace) {
   if (!build()) return;
   const sections = sidebarSections(), bids = sections.bids;
@@ -2028,6 +2076,7 @@ function showSidebar(inPlace) {
   const reuseRail = ui.sidebarSig === railSig && sidebarRows.length === bids.length &&
                     !!ui.sidebarScroll;
   if (reuseRail) {
+    ensureSidebarGlass(w, h);   // glass survives rail reuse (Perez)
     sidebarBids = bids; lastRailHighlight = -2;
     sidebarRows.forEach((row, i) => safe("rail reset", () => {
       row.setTransform_([1, 0, 0, 1, 0, 0]);
@@ -2040,31 +2089,8 @@ function showSidebar(inPlace) {
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
   lastRailHighlight = -2; railHighlightTracks = [];
-  // System Liquid Glass like App Library (UIGlassEffect clear style 1,
-  // interactive, capsule radius 32 = rail width/2): guarded probe, any
-  // failure falls back to systemMaterial blur. Alpha stays 1 (alpha < 1
-  // on an effect view forces an offscreen pass and dulls the material).
-  let blur = quiet(() => {
-    const ge = cls("UIGlassEffect");
-    if (!ge || !has(ge, "effectWithStyle:")) return null;
-    const effect = ge.call("effectWithStyle:", 1);   // clear, system App Library look
-    if (!effect) return null;
-    quiet(() => effect.setInteractive_(true));
-    return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
-  });
-  const liquid = !!blur;
-  if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
-    cls("UIBlurEffect").call("effectWithStyle:", 8)));   // systemMaterial-ish fallback
-  if (blur) {
-    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : 0.4);
-    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
-    blur.setUserInteractionEnabled_(false);
-    ui.sidebar.addSubview_(blur);
-    ui.sidebar.setBackgroundColor_(color("clearColor"));
-    log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
-  } else {
-    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.75));
-  }
+  ui.sidebarGlass = null;   // subviews were just cleared above
+  makeSidebarGlass(w, h);
   const railScroll = cls("UIScrollView").alloc().initWithFrame_([0, 0, w, h - 60]);
   quiet(() => railScroll.setShowsVerticalScrollIndicator_(false));
   quiet(() => railScroll.setAlwaysBounceVertical_(true));
