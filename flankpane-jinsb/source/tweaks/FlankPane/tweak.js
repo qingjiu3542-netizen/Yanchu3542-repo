@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.0";
+const VERSION = "0.9.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -185,9 +185,15 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
 // The app lifts its input keyH canvas points = keyH*k on screen and the
-// displayed keyboard is keyH*kf tall; shift = keyH*(kf-k) (~16pt device)
-// balances the difference so
-// input sits flush above the keyboard; scene frame never changes for
+// displayed keyboard is keyH*kf tall; shift = keyH*(kf-k) balances the
+// scale difference. But that alone left the input bar covered on device
+// (Douyin comment bar, v0.9.0 photo): bars anchored at the canvas bottom
+// are lifted only to the keyboard's top edge in canvas points, and the
+// bar's own height (input accessory / safe-area part the app does not
+// count in the overlap) stays behind the displayed keyboard. Native
+// relayouts the whole viewport so the bar clears; JS adds one input-bar
+// height (64 canvas pt, scaled by k) to the shift so the bar's bottom
+// sits flush above the keyboard top. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -214,7 +220,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
+  const shift = keyFrameH > 0 ? keyFrameH * (kf - k) + 64 * k : 0; // scale diff + input bar
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
