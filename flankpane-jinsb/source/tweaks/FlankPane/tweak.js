@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.6";
+const VERSION = "1.6.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -323,8 +323,13 @@ function keyboardGeometry() {
   // After lift: inputBottom - lift == kbTop exactly.
   const appLift = overlap * k;
   const inputBottom = paneBottom - appLift;
-  const lift = keyFrameH ? inputBottom - kbTop : 0;
-  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
+  // QQ (com.tencent.mqq) photo v1.6.6: input row icons peek above
+  // kbTop but text field covered/crop -- QQ lifts less than overlap
+  // (its input bar sits a bar-height lower than WeChat's). Extra
+  // clearance one input-bar height, QQ only; WeChat flush unchanged.
+  const qqClearance = hosted && hosted.bid === "com.tencent.mqq" ? 58 * k : 0;
+  const lift = keyFrameH ? inputBottom - kbTop + qqClearance : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom, qqClearance,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -2570,7 +2575,7 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
       "pane", frame.map(n => Math.round(n)).join(","),
       "shift", Math.round(geo.shift), "lift", Math.round(geo.lift),
       "appLift", Math.round(geo.appLift || 0),
-      "inputBottom", Math.round(geo.inputBottom || 0),
+      "inputBottom", Math.round(geo.inputBottom || 0), "qqClearance", Math.round(geo.qqClearance || 0),
       "kbTop", Math.round(geo.kbTop),
       "sync", dur.toFixed(2) + "s curve", curve);
   return true;
