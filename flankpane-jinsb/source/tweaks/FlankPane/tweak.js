@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.3";
+const VERSION = "1.6.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -50,6 +50,61 @@ const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecogni
 const RESIDENT = typeof newClass === "function" && typeof onPost === "function" &&
                  typeof callback === "function";
 const MODE = RESIDENT ? "resident" : "pump";
+
+// Pref persistence: resident.js functionsFor has NO setPref (only pump
+// Script.m does), so every guarded setPref call silently did nothing on
+// Perez's resident device -- added apps never saved, gear settings never
+// stuck, recents/geometry too. Persist locally in NSUserDefaults
+// (SpringBoard domain in resident, survives re-inject / respring) and
+// mirror to setPref when the host offers it. readPref() below shadows the
+// host one: local value wins, host value is the fallback; a later
+// jinsb-UI edit is adopted in onPrefs (adoptHostPrefs).
+const hostPref = pref;
+const LOCAL_PREFS_KEY = "com.yanchu.flankpane.localPrefs";
+let localPrefs = null, lastHostPrefs = {};
+function loadLocalPrefs() {
+  if (localPrefs) return localPrefs;
+  localPrefs = {};
+  quiet(() => {
+    const raw = cls("NSUserDefaults").standardUserDefaults()
+      .objectForKey_(LOCAL_PREFS_KEY);
+    const parsed = raw && JSON.parse(String(raw));
+    if (parsed && typeof parsed === "object") localPrefs = parsed;
+  });
+  for (const k of Object.keys(localPrefs)) lastHostPrefs[k] = hostPref(k);
+  return localPrefs;
+}
+function saveLocalPrefs() {
+  quiet(() => {
+    const d = cls("NSUserDefaults").standardUserDefaults();
+    d.setObject_forKey_(JSON.stringify(localPrefs || {}), LOCAL_PREFS_KEY);
+    if (has(d, "synchronize")) d.synchronize();
+  });
+}
+function readPref(key) {
+  const lp = loadLocalPrefs();
+  return key in lp ? lp[key] : hostPref(key);
+}
+function storePref(key, value) {
+  loadLocalPrefs()[key] = value;
+  saveLocalPrefs();
+  lastHostPrefs[key] = value;
+  if (typeof setPref === "function") quiet(() => setPref(key, value));
+}
+function adoptHostPrefs() {
+  const lp = loadLocalPrefs();
+  let changed = false;
+  for (const k of Object.keys(lp)) {
+    const host = hostPref(k);
+    if (host !== undefined && host !== null &&
+        String(host) !== String(lastHostPrefs[k]) &&
+        String(host) !== String(lp[k])) {
+      lp[k] = host; changed = true;      // edited in jinsb UI: adopt it
+    }
+    lastHostPrefs[k] = host;
+  }
+  if (changed) saveLocalPrefs();
+}
 
 let enabled = true;
 let ui = null;                        // { window, scene, target, trigger, sidebar, pane, areaTop, areaBottom }
@@ -140,25 +195,25 @@ function frameForWidth(x, y, w) {
           Math.round(Math.min(Math.max(y, 0), sh - h)), w, h];
 }
 function storedFrame(bid) {
-  if (pref("remember") === false) return null;
-  const all = safe("geometry read", () => JSON.parse(String(pref("geometry") || "{}")));
+  if (readPref("remember") === false) return null;
+  const all = safe("geometry read", () => JSON.parse(String(readPref("geometry") || "{}")));
   const f = all && all[bid];
   if (!Array.isArray(f) || f.length !== 4 || f.some(n => !isFinite(n))) return null;
   return frameForWidth(f[0], f[1], f[2]);   // old free-resized frames get re-ratioed
 }
 function saveFrame() {
-  if (!openBid || !frame || pref("remember") === false) return;
+  if (!openBid || !frame || readPref("remember") === false) return;
   safe("geometry save", () => {
-    const all = JSON.parse(String(pref("geometry") || "{}")) || {};
+    const all = JSON.parse(String(readPref("geometry") || "{}")) || {};
     // Geometry memory is the normal 9:16 frame, never the typing shape.
     all[openBid] = frame
       .map(n => Math.round(n));
-    if (typeof setPref === "function") setPref("geometry", JSON.stringify(all));
+    storePref("geometry", JSON.stringify(all));
   });
 }
 function defaultFrame() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  const pct = Math.min(98, Math.max(40, Number(pref("width")) || 92)) / 100;
+  const pct = Math.min(98, Math.max(40, Number(readPref("width")) || 92)) / 100;
   // Width setting is a cap: the height budget caps it too, ratio stays exact.
   const w = Math.min(sw * pct, sh * 0.86 / ratio);
   const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
@@ -585,7 +640,7 @@ function host(bid, scene) {
   safe("hosted clip", () => {
     view.setClipsToBounds_(true);
     view.layer().setCornerRadius_(
-      Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32)));
+      Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32)));
   });
   ui.pane.addSubview_(view);
   if (ui.launchCover && quiet(() => ui.launchCover.isHidden()) !== true)
@@ -724,7 +779,7 @@ function paneOriginGeometry() {
   return { scale, tx: r[0] + r[2] / 2 - cx, ty: r[1] + r[3] / 2 - cy, icon: true };
 }
 function paneRadius() {
-  return Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
+  return Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
 }
 function setPaneRasterize(on) {
   // Rasterize the whole pane subtree during open/close motion: one GPU
@@ -890,7 +945,7 @@ function build() {
   if (typeof whenGone === "function") whenGone(win, "setHidden:", 1);
 
   // Pane: content fills the whole ratio; no title bar (native).
-  const radius = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
+  const radius = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
   ui.pane = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
   ui.pane.setBackgroundColor_(color("systemBackgroundColor"));
   // Border shadow: pane must NOT clip (clipsToBounds clips its own
@@ -988,7 +1043,7 @@ function build() {
   gesture("UITapGestureRecognizer", "fp-notif-tap", ui.notifCapture);
 
   layoutTrigger();
-  win.setHidden_(!enabled || pref("trigger") === false && !openBid);
+  win.setHidden_(!enabled || readPref("trigger") === false && !openBid);
   log("FlankPane: window built", sw + "x" + sh);
   return true;
 }
@@ -1008,7 +1063,7 @@ function raiseAreas() {
 }
 function paintTrigger() {
   if (!ui || !ui.trigger) return;
-  const debug = pref("debugTriggerArea") === true;
+  const debug = readPref("debugTriggerArea") === true;
   ui.trigger.setBackgroundColor_(debug
     ? color("systemBlueColor").colorWithAlphaComponent_(0.42)
     : color("blackColor").colorWithAlphaComponent_(0.012));
@@ -1020,7 +1075,7 @@ function paintTrigger() {
 // switch only changes paint, never hidden/interaction.
 function paintAreas() {
   if (!ui || !ui.areaTop) return;
-  const debug = pref("debugWindowGestureAreas") === true;
+  const debug = readPref("debugWindowGestureAreas") === true;
   const paint = (view, name) => {
     view.setBackgroundColor_(debug
       ? color(name).colorWithAlphaComponent_(0.32)
@@ -1033,12 +1088,12 @@ function paintAreas() {
 function layoutTrigger() {
   if (!ui) return;
   const [sw, sh] = screenSize();
-  const thick = Math.min(24, Math.max(6, Number(pref("triggerThickness")) || 12));
-  const len = Math.min(160, Math.max(40, Number(pref("triggerLength")) || 76));
-  const y = String(pref("triggerPosition") || "右下角") === "右侧中部"
+  const thick = Math.min(24, Math.max(6, Number(readPref("triggerThickness")) || 12));
+  const len = Math.min(160, Math.max(40, Number(readPref("triggerLength")) || 76));
+  const y = String(readPref("triggerPosition") || "右下角") === "右侧中部"
     ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
   ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
-  ui.trigger.setHidden_(pref("trigger") === false);
+  ui.trigger.setHidden_(readPref("trigger") === false);
   paintTrigger(); paintAreas();
 }
 function layout() {
@@ -1105,7 +1160,7 @@ function layout() {
   raiseAreas();
 }
 function pinnedApps() {
-  return String(pref("apps") || "").split(",").map(x => x.trim()).filter(Boolean);
+  return String(readPref("apps") || "").split(",").map(x => x.trim()).filter(Boolean);
 }
 // No bundle-ID typing needed: long-press a sidebar icon pins/unpins it
 // (stored in the same optional "apps" pref the settings text field edits).
@@ -1114,8 +1169,8 @@ function togglePin(bid) {
   let pinned = pinnedApps();
   const was = pinned.includes(bid);
   pinned = was ? pinned.filter(x => x !== bid) : [bid, ...pinned].slice(0, 12);
-  if (typeof setPref === "function") setPref("apps", pinned.join(","));
-  log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "(long-press icon; no bundle ID needed)");
+  storePref("apps", pinned.join(","));
+  log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "saved apps=" + pinned.join(","));
   if (sidebarShown) showSidebar();   // refresh order + pin dot in place
   if (appPanelShown) showAppPanel(appSearchText);
 }
@@ -1124,9 +1179,9 @@ function togglePin(bid) {
 // open full screen stays visible but greyed and unpickable until the
 // user leaves it -- it is no longer filtered out of the rail.
 function sidebarSections() {
-  const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
+  const count = Math.min(8, Math.max(1, Number(readPref("sidebarCount")) || 8));
   const pinned = [...new Set(pinnedApps())];
-  const recents = String(pref("recents") || "").split(",").map(s => s.trim()).filter(Boolean);
+  const recents = String(readPref("recents") || "").split(",").map(s => s.trim()).filter(Boolean);
   const extra = [];
   safe("switcher recents", () => each(
     cls("SBMainSwitcherControllerCoordinator").sharedInstance().recentAppLayouts(), layout => {
@@ -1189,7 +1244,7 @@ function settingButton(text, frame, name) {
   return b;
 }
 function settingValue(row) {
-  const v = pref(row.key);
+  const v = readPref(row.key);
   if (row.kind === "toggle") return (v === undefined ? row.def : !!v) ? "开" : "关";
   if (row.kind === "clear") return pinnedApps().length + " 个";
   const n = Number(v) || row.def;
@@ -1200,7 +1255,7 @@ function applySettingSideEffects(key) {
   if (key === "debugTriggerArea") paintTrigger();
   if (key === "debugWindowGestureAreas") paintAreas();
   if (key === "cornerRadius" && ui.pane) {
-    const r = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
+    const r = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
     ui.pane.layer().setCornerRadius_(r);
     if (ui.launchCover) ui.launchCover.layer().setCornerRadius_(r);
   }
@@ -1211,16 +1266,16 @@ function applySettingSideEffects(key) {
 }
 function adjustSetting(i, action) {
   const row = SETTING_ROWS[i];
-  if (!row || typeof setPref !== "function") return;
+  if (!row) return;
   if (row.kind === "toggle") {
-    const cur = pref(row.key) === undefined ? row.def : !!pref(row.key);
-    setPref(row.key, !cur);
-  } else if (row.kind === "clear") setPref("apps", "");
+    const cur = readPref(row.key) === undefined ? row.def : !!readPref(row.key);
+    storePref(row.key, !cur);
+  } else if (row.kind === "clear") storePref("apps", "");
   else {
-    const cur = Number(pref(row.key)) || row.def;
+    const cur = Number(readPref(row.key)) || row.def;
     const next = Math.min(row.max, Math.max(row.min,
       Math.round((cur + (action === "plus" ? row.step : -row.step)) * 100) / 100));
-    setPref(row.key, next);
+    storePref(row.key, next);
   }
   log("FlankPane: settings", row.key, settingValue(row), "(app panel gear)");
   applySettingSideEffects(row.key);
@@ -1290,12 +1345,67 @@ function isRealAppPath(path) {
     p.includes("/containers/Bundle/Application/") ||
     p.includes("/private/var/containers/");
 }
+// Desktop-visible whitelist (Perez photo v1.6.3: system 184 with
+// placeholder wireframe icons -- ScreenCon/ServicesPa/SESUI/SpringBoard
+// etc. are internal system apps allApplications enumerates; they have
+// no home-screen icon). Only bundle ids that actually have a home
+// screen / App Library icon may enter the picker. Guarded probes of
+// every icon-model route; empty result = probe failed, caller falls
+// back to the strict filters in add().
+function visibleAppIds() {
+  const ids = new Set();
+  const bidOf = o => {
+    if (!o) return null;
+    for (const sel of ["bundleIdentifier", "applicationBundleID",
+                       "bundleID", "applicationIdentifier"]) {
+      const v = has(o, sel) && quiet(() => o[sel]());
+      if (v && String(v).includes(".")) return String(v);
+    }
+    const appObj = has(o, "application") && quiet(() => o.application());
+    return appObj ? bidOf(appObj) : null;
+  };
+  const addIcon = icon => { const b = bidOf(icon); if (b) ids.add(b); };
+  const addIcons = list => each(list, addIcon);
+  safe("visible icons views", () => each(views("SBIconView"), v =>
+    addIcon(has(v, "icon") && quiet(() => v.icon()))));
+  safe("visible icons model", () => {
+    const ctrl = cls("SBIconController").sharedInstance();
+    const mgr = has(ctrl, "iconManager") && quiet(() => ctrl.iconManager());
+    const model = mgr && ((has(mgr, "iconModel") && quiet(() => mgr.iconModel())) ||
+                          (has(mgr, "model") && quiet(() => mgr.model())));
+    if (!model) return;
+    for (const sel of ["leafIcons", "allLeafIcons", "visibleLeafIcons",
+                       "_leafIcons", "icons", "allIcons"]) {
+      if (!has(model, sel)) continue;
+      const before = ids.size;
+      addIcons(quiet(() => model[sel]()));
+      if (ids.size > before) break;
+    }
+    // Folder contents are desktop-visible too.
+    for (const sel of ["folderIcons", "allFolderIcons", "folders"]) {
+      if (!has(model, sel)) continue;
+      each(quiet(() => model[sel]()), folder => {
+        const lists = has(folder, "lists") && quiet(() => folder.lists());
+        each(lists, list => addIcons(has(list, "icons") &&
+          quiet(() => list.icons())));
+        addIcons(has(folder, "icons") && quiet(() => folder.icons()));
+      });
+    }
+  });
+  return ids;
+}
 function allApps() {
   const found = new Map();
+  const visible = visibleAppIds();
+  const pinnedSet = new Set(pinnedApps());
+  if (visible.size) log("FlankPane: app panel desktop-visible whitelist", visible.size);
   const probe = (o, sel) => (o && has(o, sel)) ? quiet(() => o[sel]()) : null;
   const add = (bid, name, obj) => {
     bid = String(bid || "");
     if (!isRealAppId(bid) || found.has(bid)) return;
+    // Placeholder-icon internal apps have no desktop icon: whitelist
+    // gate (already-pinned stay listable so they can be removed).
+    if (visible.size && !visible.has(bid) && !pinnedSet.has(bid)) return;
     const type = obj ? probe(obj, "applicationType") : null;
     if (type && type !== "System" && type !== "User") return;   // Internal/extension etc.
     // Placeholder / hidden / non-launchable entries (wireframe icons in
@@ -1305,7 +1415,8 @@ function allApps() {
                           "isLaunchProhibited", "isWebApplication", "isNewsstand",
                           "isFolder", "isDownloading", "isAppClip", "isWatchKitApp"])
         if (probe(obj, flag)) return;
-      for (const flag of ["isInstalled", "isLaunchable", "launchable"])
+      for (const flag of ["isInstalled", "isLaunchable", "launchable",
+                          "isVisible", "visible", "isDisplayable"])
         if (probe(obj, flag) === false) return;
       const path = probe(obj, "bundlePath") ||
         (probe(obj, "bundleURL") && String(probe(obj, "bundleURL")));
@@ -1344,7 +1455,7 @@ function allApps() {
       (has(a, "itemName") && quiet(() => a.itemName())), a));
   });
   // Fallback: pinned/recents are always listable (same real-app filter).
-  [...pinnedApps(), ...String(pref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null, null));
+  [...pinnedApps(), ...String(readPref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null, null));
   // Dedupe by display name within system/user (家庭 x3, 钱包 x4 in the
   // photo): keep the most canonical bundle id for each name.
   const byName = new Map();
@@ -1497,7 +1608,7 @@ function showSidebar() {
   const h = visible * 60 + 64 + sepExtra;   // icon area scrolls vertically above fixed four-grid row
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
-  const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
+  const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
@@ -1693,9 +1804,9 @@ function openPane(bid, originRect) {
   openBid = bid;
   frame = storedFrame(bid) || defaultFrame();
   safe("save recent", () => {
-    const recents = String(pref("recents") || "").split(",").map(s => s.trim()).filter(s => s && s !== bid);
+    const recents = String(readPref("recents") || "").split(",").map(s => s.trim()).filter(s => s && s !== bid);
     recents.unshift(bid);
-    if (typeof setPref === "function") setPref("recents", recents.slice(0, 8).join(","));
+    storePref("recents", recents.slice(0, 8).join(","));
   });
   layout();
   applyNativeShadow();
@@ -2093,7 +2204,7 @@ function hideNotifCapture(reason) {
   const was = notifCaptureShown; notifCaptureShown = false;
   ui.notifCapture.setHidden_(true);
   ui.window.setWindowLevel_(100);       // back below CC/NC/CoverSheet
-  if (!enabled || (pref("trigger") === false && !openBid)) ui.window.setHidden_(true);
+  if (!enabled || (readPref("trigger") === false && !openBid)) ui.window.setHidden_(true);
   if (was) log("FlankPane: notification capture strip removed (" + reason + "), level 100");
 }
 function showNotifCapture(view, reassert) {
@@ -2125,7 +2236,7 @@ function onNotifTap() {
   log("FlankPane: notification capture tap ignored; pull down to float");
 }
 function onBannerAppear(destination, presentable) {
-  if (pref("notificationPull") === false) return;
+  if (readPref("notificationPull") === false) return;
   const bid = notifBundleId(presentable);
   if (!bid) { log("FlankPane: notification banner, no bundle id read; leaving native"); return; }
   if (!build()) return;
@@ -2312,7 +2423,7 @@ let notifPullArmed = false;
 let notifSuppressAreaUntil = 0; // v0.7.8: finger still down at commit
 function onNotifPull(g) {
   const state = Number(quiet(() => g.state()));   // 1 began 2 changed 3 ended 4 cancelled 5 failed
-  if (pref("notificationPull") === false || !notifBanner) return;
+  if (readPref("notificationPull") === false || !notifBanner) return;
   const view = has(g, "view") ? quiet(() => g.view()) : null;
   const t = quiet(() => g.translationInView_(view)) || [0, 0];
   const x = Number(t[0]) || 0, y = Number(t[1]) || 0;
@@ -2729,17 +2840,18 @@ hook("+SBHIconViewApplicationShortcutsContextMenuProvider",
      });
 
 // ---- settings ----
-let lastOpenPref = !!pref("open");
-let lastShape = String(pref("width"));
+let lastOpenPref = !!readPref("open");
+let lastShape = String(readPref("width"));
 onPrefs(() => {
-  const want = !!pref("open");
+  adoptHostPrefs();
+  const want = !!readPref("open");
   if (want !== lastOpenPref) {
     lastOpenPref = want;
-    if (want) openPane(String(pref("bundleId") || "").trim());
+    if (want) openPane(String(readPref("bundleId") || "").trim());
     else closePane();
     return;
   }
-  const shape = String(pref("width"));
+  const shape = String(readPref("width"));
   if (shape !== lastShape) {
     lastShape = shape;
     if (openBid) { const f = defaultFrame();
@@ -2749,7 +2861,7 @@ onPrefs(() => {
     if (!build()) return;
     layoutTrigger();
     if (openBid) layout();
-    if (pref("trigger") === false) hideSidebar();
+    if (readPref("trigger") === false) hideSidebar();
   });
 });
 onSwitch(on => {
