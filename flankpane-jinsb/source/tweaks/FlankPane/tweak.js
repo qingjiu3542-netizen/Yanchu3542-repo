@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.0";
+const VERSION = "0.5.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -205,6 +205,7 @@ function reassert(reason, quietLog) {
         log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
         ui.pane.addSubview_(hosted.view);
       }
+      raiseAreas();
       if (quiet(() => hosted.scene.contentState()) === 2 &&
           Number(quiet(() => hosted.view.alpha())) < 1)
         hosted.view.call("setAlpha:", 1);
@@ -309,7 +310,7 @@ function host(bid, scene) {
   }
   view.call("setAlpha:", 0);
   ui.pane.addSubview_(view);
-  layout();
+  layout(); raiseAreas();
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
   lockKeyboard();
@@ -463,8 +464,10 @@ function build() {
   win.addSubview_(ui.sidebar);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
-  // Native FPEdgeHandle: clear normally; DebugTriggerArea pref paints it
-  // systemBlue 0.42 with a 1pt border. Gesture works either way.
+  // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42
+  // with a 1pt border; normally black 0.012, NOT clearColor -- the
+  // pass-through window lets touches fall through fully transparent views,
+  // which is why the trigger would not swipe out with debug off.
   paintTrigger();
   ui.trigger.setClipsToBounds_(true);
   win.addSubview_(ui.trigger);
@@ -480,11 +483,21 @@ function setChromeVisible(v) {
   if (!ui || !ui.areaTop) return;
   ui.areaTop.setHidden_(!v); ui.areaBottom.setHidden_(!v);
 }
+// Up/down areas are window siblings of the pane; the pane (and its hosted
+// presentation view) must never bury them. Re-raise after host/layout/
+// reassert/open -- anywhere z-order can change.
+function raiseAreas() {
+  if (!ui || !ui.areaTop) return;
+  ui.window.bringSubviewToFront_(ui.areaTop);
+  ui.window.bringSubviewToFront_(ui.areaBottom);
+  if (ui.trigger) ui.window.bringSubviewToFront_(ui.trigger);
+}
 function paintTrigger() {
   if (!ui || !ui.trigger) return;
   const debug = pref("debugTriggerArea") === true;
   ui.trigger.setBackgroundColor_(debug
-    ? color("systemBlueColor").colorWithAlphaComponent_(0.42) : color("clearColor"));
+    ? color("systemBlueColor").colorWithAlphaComponent_(0.42)
+    : color("blackColor").colorWithAlphaComponent_(0.012));
   quiet(() => ui.trigger.layer().setBorderWidth_(debug ? 1 : 0));
   quiet(() => ui.trigger.layer().call("setBorderColor:", color("systemBlueColor").CGColor()));
 }
@@ -537,6 +550,7 @@ function layout() {
     hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
+  raiseAreas();
 }
 function sidebarApps() {
   const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
@@ -684,7 +698,7 @@ function openPane(bid) {
   animatePaneIn();
   ui.window.setHidden_(false);
   ui.window.bringSubviewToFront_(ui.pane);
-  ui.window.bringSubviewToFront_(ui.trigger);
+  raiseAreas();
   log("FlankPane: opening", bid);
   const id = ++openId;
   inTurn(() => waitForScene(bid, id, 0));
