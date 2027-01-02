@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -642,8 +642,8 @@ function paintTrigger() {
   ui.trigger.setBackgroundColor_(debug
     ? color("systemBlueColor").colorWithAlphaComponent_(0.42)
     : color("blackColor").colorWithAlphaComponent_(0.012));
-  quiet(() => ui.trigger.layer().setBorderWidth_(debug ? 1 : 0));
-  quiet(() => ui.trigger.layer().call("setBorderColor:", color("systemBlueColor").CGColor()));
+  // No layer border color: that CF type cannot cross the JS bridge safely;
+  // resident mode crashed SpringBoard there (v1.1.0 photo). Background only.
 }
 // Native DebugWindowGestureAreas: top systemPurple / bottom systemOrange
 // 0.32 + 1pt border; off = black 0.012 (hit-testable, invisible). The
@@ -655,8 +655,7 @@ function paintAreas() {
     view.setBackgroundColor_(debug
       ? color(name).colorWithAlphaComponent_(0.32)
       : color("blackColor").colorWithAlphaComponent_(0.012));
-    quiet(() => view.layer().setBorderWidth_(debug ? 1 : 0));
-    if (debug) quiet(() => view.layer().call("setBorderColor:", color(name).CGColor()));
+    // background-only debug paint; no layer border color (crash above)
   };
   paint(ui.areaTop, "systemPurpleColor");
   paint(ui.areaBottom, "systemOrangeColor");
@@ -789,9 +788,7 @@ function showSidebar() {
     const row = cls("UIView").alloc().initWithFrame_([10, 10 + i * 60, 44, 44]);
     row.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.60));
     row.layer().setCornerRadius_(13);
-    row.layer().setBorderWidth_(1);
-    quiet(() => row.layer().call("setBorderColor:",
-      color("whiteColor").colorWithAlphaComponent_(0.38).CGColor()));
+    // no layer border color (resident crash); plain rounded icon row
     row.setClipsToBounds_(true);
     const icon = cls("UIImageView").alloc().initWithFrame_([0, 0, 44, 44]);
     const img = iconOf(bid);
@@ -857,10 +854,10 @@ function highlightSidebarAt(point) {
         point[1] >= f[1] && point[1] < f[1] + f[3]) hit = i;
   });
   sidebarRows.forEach((row, i) => safe("rail highlight", () => {
-    row.layer().setBorderWidth_(i === hit ? 4 : 1);
-    quiet(() => row.layer().call("setBorderColor:", (i === hit
-      ? color("systemBlueColor")
-      : color("whiteColor").colorWithAlphaComponent_(0.38)).CGColor()));
+    // Highlight without layer border color: scale + alpha only.
+    const sc = i === hit ? 1.14 : 1;
+    row.setTransform_([sc, 0, 0, sc, 0, 0]);
+    row.setAlpha_(hit < 0 || i === hit ? 1 : 0.55);
   }));
   return hit;
 }
