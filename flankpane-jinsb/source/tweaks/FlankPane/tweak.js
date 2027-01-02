@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.3) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.2";
+const VERSION = "0.5.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -36,7 +36,9 @@ let openBid = null, minimizedBid = null, frontApp = null;
 let frame = null;                     // [x, y, w, h] of the pane
 let drag = null;                      // { kind, f } while a pan is in flight
 let openId = 0, made = 0, keyTop = null;
-let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signature
+let keysLayer = null, keysFit = "", keysValues = null; // keyboard layer + fit signature/values
+let pendingBid = null, unhosting = false; // open/teardown re-entry guards (respring hardening)
+let lastKeyTiming = { duration: 0.25, curve: 7 }; // system keyboard timing, native-style
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
@@ -151,7 +153,7 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // JS combines both: fixed canvas (414x736 at 9:16), view scale
 // k = paneW/canvasW, keyboard layer fitted at the SAME k (not paneW/screenW)
 // and bottom-flush with the pane. The scene frame is bottom-aligned with
-// the screen (sceneY = sh-canvasH, sceneX centred), so the keyboard frame
+// the screen (sceneY = sh-canvasH, sceneX clamped >= 0), so the keyboard frame
 // the app receives overlaps the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
 // The app therefore lifts its input keyH canvas points = keyH*k on screen,
@@ -164,8 +166,13 @@ function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
   const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
   const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
+  // Origin clamped non-negative (v0.5.2 used sceneX -6 on device; a negative
+  // scene origin is a respring suspect). Bottom alignment is what makes
+  // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
+  // sceneX only shifts the canvas sideways, never the vertical overlap.
   return { sw, sh, canvasW, canvasH,
-           sceneX: Math.round((sw - canvasW) / 2), sceneY: sh - canvasH };
+           sceneX: Math.max(0, Math.round((sw - canvasW) / 2)),
+           sceneY: Math.max(0, sh - canvasH) };
 }
 function keyboardGeometry() {
   const c = canvasGeometry();
@@ -239,7 +246,7 @@ function keyboardWindow() {
 // on it, bottom flush with the pane bottom. Never-ending animations, so the window
 // itself is untouched and the fit can simply be removed again.
 const KEY_PATHS = ["transform.scale", "transform.translation.x", "transform.translation.y"];
-function fitKeyboard(win) {
+function fitKeyboard(win, sync) {
   if (!hosted || minimizedBid || !frame) return;
   win = win || keyboardWindow();
   if (!win) return;                   // created on first use; didPresentScene refits
@@ -251,28 +258,54 @@ function fitKeyboard(win) {
   const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
   if (!layer) return;
-  const sig = [k, tx, ty].map(n => n.toFixed(2)).join("/");
-  if (layer === keysLayer && sig === keysFit) return;   // keep-alive reasserts quietly
-  keysFit = sig;
   const values = [k, tx, ty];
+  const sig = values.map(n => n.toFixed(2)).join("/");
+  if (sig === keysFit && keysLayer) return;   // already fitted (proxy identity untrusted)
+  const from = keysValues || [1, 0, 0];       // identity before first fit
+  keysFit = sig; keysValues = values;
+  // Sync (v0.5.3): on a keyboard will-change event we fit BEFORE orig runs,
+  // animating only the keyboard layer from its current fit to the target
+  // with the keyboard's own duration/curve -- native setKeyboardVisible:
+  // moves in the will phase with UIKeyboardAnimationDuration/Curve and
+  // BeginFromCurrentState, so input and keyboard travel together instead
+  // of the input catching up afterwards. Layout is never wrapped (0.4.0).
+  // A steady fit (open/drag/keep-alive) stays a never-ending constant.
+  const dur = sync ? Math.min(1, Math.max(0.05, Number(sync.duration) || 0.25)) : 1e9;
+  const curveName = { 0: "easeInEaseOut", 1: "easeIn", 2: "easeOut", 3: "linear" }
+    [sync ? Number(sync.curve) : -1] || "easeOut";
   KEY_PATHS.forEach((path, i) => {
-    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-    a.call("setFromValue:", values[i]);
-    a.call("setToValue:", values[i]);
-    a.call("setDuration:", 1e9);
-    a.call("setRemovedOnCompletion:", false);
-    layer.call("addAnimation:forKey:", a, "flankpane." + path);
+    safe("keyboard fit", () => {
+      const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
+      a.call("setFromValue:", sync ? from[i] : values[i]);
+      a.call("setToValue:", values[i]);
+      a.call("setDuration:", dur);
+      a.call("setRemovedOnCompletion:", false);
+      if (sync) {
+        a.call("setFillMode:", "forwards");
+        const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", curveName));
+        if (tf) a.call("setTimingFunction:", tf);
+      }
+      layer.call("addAnimation:forKey:", a, "flankpane." + path);
+    });
   });
   if (keysLayer !== layer && typeof whenGone === "function")
     whenGone(layer, "removeAllAnimations", 0);
   keysLayer = layer;
   log("FlankPane: keyboard fitted scale", k.toFixed(3),
       "tx", Math.round(tx), "ty", Math.round(ty),
-      "pane", frame.map(n => Math.round(n)).join(","));
+      "pane", frame.map(n => Math.round(n)).join(","),
+      sync ? "sync " + dur.toFixed(2) + "s curve " + (sync.curve ?? 7) : "steady");
+  if (sync) {                          // settle into the never-ending constant
+    const settled = sig;
+    after(dur + 0.05, () => {
+      if (keysFit !== settled || !hosted || minimizedBid) return;
+      keysFit = ""; fitKeyboard();
+    });
+  }
 }
 function unfitKeyboard() {
   if (!keysLayer) return;
-  const layer = keysLayer; keysLayer = null; keysFit = "";
+  const layer = keysLayer; keysLayer = null; keysFit = ""; keysValues = null;
   KEY_PATHS.forEach(path => safe("keyboard unfit",
     () => layer.call("removeAnimationForKey:", "flankpane." + path)));
   log("FlankPane: keyboard unfitted");
@@ -298,33 +331,39 @@ function lockKeyboard() {
 function endKeyboard() {
   unfitKeyboard();                    // full size again before the lock goes away
   if (!hosted || !hosted.keyboard) return;
-  safe("keyboard unlock", () => hosted.keyboard.invalidate());
-  hosted.keyboard = null;
+  const lock = hosted.keyboard; hosted.keyboard = null;   // once only, re-entry safe
+  safe("keyboard unlock", () => lock.invalidate());
   log("FlankPane: keyboard lock released");
 }
 function host(bid, scene) {
+  if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
+  log("FlankPane: host begin", bid);
   const forward = !(has(scene.settings(), "isForeground") && scene.settings().isForeground());
   if (forward) setForeground(scene, true);
+  // Unique presenter identifier every time: reusing a live name ends SpringBoard.
   const presenter = quiet(() => scene.uiPresentationManager()
     .call("createPresenterWithIdentifier:", "com.yanchu.flankpane." + ++made));
   if (!presenter) { if (forward) setForeground(scene, false); return false; }
   hosted = { bid, scene, presenter, forward, view: null, keyboard: null };
-  presenter.activate();
+  if (!safe("presenter activate", () => { presenter.activate(); return true; })) {
+    unhost(); return false;
+  }
   const view = hosted.view = quiet(() => presenter.presentationView());
   if (!view) { unhost(); return false; }
-  if (has(view, "setCurrentPresentationContext:")) {
+  if (has(view, "setCurrentPresentationContext:")) safe("presentation context", () => {
     const context = presenter.presentationContext().mutableCopy();
     context.call("setAppearanceStyle:", 2);                  // live content, not a snapshot
     context.call("setBackgroundColorWhileNotHosting:", color("clearColor"));
     context.call("setBackgroundColorWhileHosting:", color("clearColor"));
     view.call("setCurrentPresentationContext:", context);
-  }
+  });
   view.call("setAlpha:", 0);
   ui.pane.addSubview_(view);
   layout(); raiseAreas();
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
   lockKeyboard();
+  pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
   after(0.3, () => { if (hosted === hh) reassert("open"); });
@@ -338,20 +377,26 @@ function reveal(h, waited) {          // black until first frame; contentState 2
   h.view.call("setAlpha:", 1);
 }
 function unhost() {
-  endKeyboard();
-  const h = hosted; hosted = null;
-  if (!h) return;
-  if (h.view) safe("remove hosted view", () => h.view.removeFromSuperview());
-  safe("presenter deactivate", () => h.presenter.deactivate());
-  safe("presenter invalidate", () => h.presenter.invalidate());
-  // Restore full-screen frame/foreground only if we brought it forward and it is
-  // not the app now on screen for real.
-  if (h.forward && h.bid !== frontApp && quiet(() => h.scene.isValid()))
-    setForeground(h.scene, false);
-  else if (quiet(() => h.scene.isValid())) {
-    const keep = frame; frame = null; setForeground(h.scene, true); frame = keep;
-  }
-  log("FlankPane: unhosted", h.bid);
+  if (unhosting) { log("FlankPane: unhost skipped (already tearing down)"); return; }
+  if (!hosted) { unfitKeyboard(); return; }
+  unhosting = true;
+  try {
+    const h = hosted;
+    log("FlankPane: unhost begin", h.bid);
+    endKeyboard();                    // unfit, then release the lock, once
+    hosted = null;                    // hooks re-entering during teardown see no host
+    if (h.view) safe("remove hosted view", () => h.view.removeFromSuperview());
+    safe("presenter deactivate", () => h.presenter.deactivate());
+    log("FlankPane: presenter deactivated", h.bid);
+    safe("presenter invalidate", () => h.presenter.invalidate());
+    log("FlankPane: presenter invalidated", h.bid);
+    if (h.forward && h.bid !== frontApp && quiet(() => h.scene.isValid()))
+      setForeground(h.scene, false);
+    else if (quiet(() => h.scene.isValid())) {
+      const keep = frame; frame = null; setForeground(h.scene, true); frame = keep;
+    }
+    log("FlankPane: unhosted", h.bid);
+  } finally { unhosting = false; }
 }
 function waitForScene(bid, id, attempt) {
   if (id !== openId || hosted || openBid !== bid) return;
@@ -364,6 +409,7 @@ function waitForScene(bid, id, attempt) {
   if (attempt === 0) safe("launch suspended", () =>
     app().call("launchApplicationWithIdentifier:suspended:", bid, true));
   if (attempt >= 20) {
+    pendingBid = null;
     log("FlankPane: gave up waiting for scene of", bid, scene ? "(scene but no process)" : "(no scene)");
     closePane();
     return;
@@ -693,6 +739,10 @@ function highlightSidebarAt(point) {
 function openPane(bid) {
   if (!enabled || !bid) return;
   bid = String(bid);
+  if (pendingBid) {                    // an open is already in flight: no double host
+    log("FlankPane: open ignored for", bid, "(already opening", pendingBid + ")");
+    return;
+  }
   if (bid === minimizedBid && hosted) { restorePane(); return; }
   if (openBid === bid && hosted && !minimizedBid) { closePane(); return; }
   if (bid === frontApp) { log("FlankPane:", bid, "is already open full screen, not hosting it"); return; }
@@ -712,6 +762,7 @@ function openPane(bid) {
   ui.window.setHidden_(false);
   ui.window.bringSubviewToFront_(ui.pane);
   raiseAreas();
+  pendingBid = bid;
   log("FlankPane: opening", bid);
   const id = ++openId;
   inTurn(() => waitForScene(bid, id, 0));
@@ -742,7 +793,7 @@ function restorePane() {
   log("FlankPane: restored", openBid);
 }
 function closePane() {
-  openId++;
+  openId++; pendingBid = null;
   saveFrame();
   inTurn(unhost);
   openBid = null; minimizedBid = null; keyTop = null; keyFrameH = 0;
@@ -841,10 +892,12 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 // page is never torn down by an interruption. Mirror that: reassert also
 // re-shows our window/pane if anything hid them while a pane is open.
 if (typeof every === "function") every(3, () => {
-  if (ui && enabled && openBid && !minimizedBid) {
-    ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
-  }
-  reassert("keep-alive");
+  try {
+    if (ui && enabled && openBid && !minimizedBid) {
+      ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
+    }
+    reassert("keep-alive");
+  } catch (e) { log("FlankPane keep-alive:", String(e)); }
 });
 hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
   orig();
@@ -857,12 +910,14 @@ hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
 // Going home backgrounds every app, the hosted one too: re-foreground after.
 hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   orig();
-  frontApp = (display && has(display, "bundleIdentifier"))
-    ? quiet(() => display.bundleIdentifier()) : null;
-  if (hosted && !minimizedBid && frontApp !== hosted.bid) {
-    after(0.4, () => reassert("front-change"));
-    after(1.2, () => reassert("front-change-settled"));
-  }
+  try {
+    frontApp = (display && has(display, "bundleIdentifier"))
+      ? quiet(() => display.bundleIdentifier()) : null;
+    if (hosted && !minimizedBid && frontApp !== hosted.bid) {
+      after(0.4, () => reassert("front-change"));
+      after(1.2, () => reassert("front-change-settled"));
+    }
+  } catch (e) { log("FlankPane front-change:", String(e)); }
 });
 // Intercept, don't repair: while the pane is up, the system periodically
 // tries to reset the hosted scene to full screen (background app opened and
@@ -909,9 +964,9 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
        try { intercepted = interceptSettings(self, settings); }
        catch (e) { log("FlankPane intercept:", String(e)); }
        const r = orig(intercepted || settings, context, completion);
-       // Fallback only: view attachment/alpha and any scene we could not
-       // identify. Settings already intercepted need no repair (no drift).
-       if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
+       try {
+         if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
+       } catch (e) { log("FlankPane scene-settings:", String(e)); }
        return r;
      });
 // Control Center / Notification Center coming up: the pane window (level 100)
@@ -932,7 +987,9 @@ hook("SBCoverSheetPresentationManager", "_prepareForPresentationTransitionForUse
      });
 hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   orig();
-  if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
+  try {
+    if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
+  } catch (e) { log("FlankPane app-exit:", String(e)); }
 });
 // Keyboard up/down from two sources (PullOver-proved): the arbiter is told about
 // every app's keyboard, the switcher gets a frame for some. v0.3.8 heard neither
@@ -950,63 +1007,91 @@ function parseFrame(v) {
   return null;
 }
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
-function keyboardAt(source, up, rawFrame) {
+function logAvoid() {
+  const geo = keyboardGeometry();
+  if (geo.keyH === lastAvoid) return;
+  lastAvoid = geo.keyH;
+  if (geo.keyH) log("FlankPane: keyboard avoid shift 0",
+      "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
+      "scale", geo.k.toFixed(3), "canvas", geo.canvasW + "x" + geo.canvasH,
+      "scene frame", geo.sceneFrame.join(","),
+      keyEstimated ? "(estimated height)" : "");
+}
+function keyboardAt(source, up, rawFrame, timing) {
   const f = parseFrame(rawFrame);
   const [, sh] = screenSize();
   const real = up && f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
   const keyH = up ? (real || Math.round(sh * 0.38)) : 0;
   if (hosted && !minimizedBid && lastKeyUp === !!up &&
       (!up || Math.abs(keyH - lastKeyH) < 20)) return;
+  if (timing && isFinite(Number(timing.duration)) && Number(timing.duration) > 0)
+    lastKeyTiming = { duration: Number(timing.duration), curve: Number(timing.curve) || 7 };
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
-      "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
+      "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
+      "sync", lastKeyTiming.duration.toFixed(2) + "s");
   if (!hosted || minimizedBid) return;
   lastKeyUp = !!up; lastKeyH = keyH;
   if (up) {
-    keyFrameH = keyH;   // estimate until a real frame lands
+    keyFrameH = keyH;
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
-    reassert("keyboard-up", true);   // app lifts only its input; shift 0
+    // Pre-fit BEFORE orig (callers invoke us first): the keyboard layer is
+    // already travelling with the system animation when the app starts its
+    // own avoidance, so input and keyboard move together. Scene frame is
+    // constant; layout() only logs the avoid line, geometry is unchanged.
+    if (!hosted.keyboard) lockKeyboard();
+    fitKeyboard(null, lastKeyTiming);
+    logAvoid();           // no layout(): identity-reset sequence made input lag
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    reassert("keyboard-down", true); // input settles back; shift 0
+    fitKeyboard(null, lastKeyTiming);   // stay fitted while it slides away
+    logAvoid();
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
 }
 hook("_UIKeyboardArbiterClientInputDestination",
      "_didHandleKeyboardClientChange:shouldConsiderSnapshottingKeyboard:isLocalEvent:",
      (self, orig, info) => {
-       const handled = orig();
-       try {
+       try {                            // will phase: fit before the system moves
          if (!info) log("FlankPane: keyboard arbiter event with no info");
          else keyboardAt("arbiter",
            !!quiet(() => info.keyboardOnScreen()) && !quiet(() => info.isFloating()),
            quiet(() => info.keyboardPosition()));
        } catch (e) { log("FlankPane keyboard arbiter:", String(e)); }
-       return handled;
+       return orig();
      });
 hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, orig, note) => {
-  orig();
-  try {
+  try {                                 // will-change: pre-fit, then let orig run
     const value = note && note.call("valueForKeyPath:", "userInfo.UIKeyboardFrameEndUserInfoKey");
     const f = parseFrame(value);
+    const timing = {
+      duration: Number(quiet(() => note.call("valueForKeyPath:",
+        "userInfo.UIKeyboardAnimationDurationUserInfoKey"))) || 0,
+      curve: Number(quiet(() => note.call("valueForKeyPath:",
+        "userInfo.UIKeyboardAnimationCurveUserInfoKey"))) || 7 };
     if (f) { const [, sh] = screenSize();
-      keyboardAt("switcher", f[1] < sh - 100 && f[1] + f[3] >= sh - 1, f); }
+      keyboardAt("switcher", f[1] < sh - 100 && f[1] + f[3] >= sh - 1, f, timing); }
     else log("FlankPane: keyboard switcher event, unparsed frame", String(value));
   } catch (e) { log("FlankPane keyboard switcher:", String(e)); }
+  orig();
 });
 // The keyboard window may not exist when the lock is taken; fit it as it presents.
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
+       try {                            // fit as it presents, before orig settles it
+         if (hosted && !minimizedBid)
+           fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
+             ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
+             lastKeyTiming);
+       } catch (e) { log("FlankPane keyboard present:", String(e)); }
        orig();
-       if (!hosted || minimizedBid) return;
-       fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
-         ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null);
      });
 
 // ---- long-press an icon -> 用浮窗打开 ----
 hook("SBIconView", "applicationShortcutItems", (self, orig) => {
   const items = [];
-  each(orig(), item => items.push(item));
+  try { each(orig(), item => items.push(item)); }
+  catch (e) { log("FlankPane shortcut items:", String(e)); return items; }
   if (!enabled) return items;
   const bid = (has(self, "applicationBundleIdentifierForShortcuts") &&
                quiet(() => self.applicationBundleIdentifierForShortcuts())) ||
@@ -1014,11 +1099,13 @@ hook("SBIconView", "applicationShortcutItems", (self, orig) => {
                quiet(() => self.applicationBundleIdentifier()));
   const Item = cls("SBSApplicationShortcutItem");
   if (!bid || !Item) return items;
-  const item = Item.alloc().init();
-  item.setLocalizedTitle_("用浮窗打开");
-  item.setBundleIdentifierToLaunch_(String(bid));
-  item.setType_(TYPE);
-  items.push(item);
+  safe("shortcut item", () => {
+    const item = Item.alloc().init();
+    item.setLocalizedTitle_("用浮窗打开");
+    item.setBundleIdentifierToLaunch_(String(bid));
+    item.setType_(TYPE);
+    items.push(item);
+  });
   return items;
 });
 function handleShortcut(item, bid) {
@@ -1029,11 +1116,19 @@ function handleShortcut(item, bid) {
 }
 hook("SBHIconViewApplicationShortcutsContextMenuProvider",
      "shouldActivateApplicationShortcutItem:atIndex:forIconView:",
-     (self, orig, item, index, iconView) =>
-       handleShortcut(item, null) ? false : orig(item, index, iconView));
+     (self, orig, item, index, iconView) => {
+       try { if (handleShortcut(item, null)) return false; }
+       catch (e) { log("FlankPane shortcut:", String(e)); }
+       return orig(item, index, iconView);
+     });
 hook("+SBHIconViewApplicationShortcutsContextMenuProvider",
      "activateShortcut:withBundleIdentifier:forIconView:",
-     (self, orig, item, bid, iconView) => { if (!handleShortcut(item, bid)) orig(item, bid, iconView); });
+     (self, orig, item, bid, iconView) => {
+       let handled = false;
+       try { handled = handleShortcut(item, bid); }
+       catch (e) { log("FlankPane shortcut:", String(e)); }
+       if (!handled) orig(item, bid, iconView);
+     });
 
 // ---- settings ----
 let lastOpenPref = !!pref("open");
