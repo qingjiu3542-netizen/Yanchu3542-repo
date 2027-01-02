@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.6";
+const VERSION = "0.5.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -293,7 +293,12 @@ function fitKeyboard(win, sync) {
   // A steady fit (open/drag/keep-alive) stays a never-ending constant.
   const dur = sync ? Math.min(1, Math.max(0.05, Number(sync.duration) || 0.25)) : 1e9;
   const curveName = { 0: "easeInEaseOut", 1: "easeIn", 2: "easeOut", 3: "linear" }
-    [sync ? Number(sync.curve) : -1] || "easeOut";
+    [sync ? Number(sync.curve) : -1];
+  // Curve 7 is the private system-keyboard curve (native passes it through
+  // (curve&7)<<16 to UIView). Mapping it to easeOut made the fitted keyboard
+  // drift a little against the input mid-flight. Its bezier approximation
+  // is cubic-bezier(0.38, 0.7, 0.125, 1); use those control points directly.
+  const keyboardCurve = sync && Number(sync.curve) === 7;
   KEY_PATHS.forEach((path, i) => {
     safe("keyboard fit", () => {
       const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
@@ -303,7 +308,11 @@ function fitKeyboard(win, sync) {
       a.call("setRemovedOnCompletion:", false);
       if (sync) {
         a.call("setFillMode:", "forwards");
-        const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", curveName));
+        const tf = keyboardCurve
+          ? quiet(() => cls("CAMediaTimingFunction").call(
+              "functionWithControlPoints::::", 0.38, 0.7, 0.125, 1))
+            || quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"))
+          : quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", curveName || "easeOut"));
         if (tf) a.call("setTimingFunction:", tf);
       }
       layer.call("addAnimation:forKey:", a, "flankpane." + path);
