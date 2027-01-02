@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.9) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.0) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,7 +22,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.9";
+const VERSION = "0.4.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -209,7 +209,7 @@ function reassert(reason, quietLog) {
           Number(quiet(() => hosted.view.alpha())) < 1)
         hosted.view.call("setAlpha:", 1);
     }
-    layout();
+    layout(reason.indexOf("keyboard") === 0 ? 0.25 : 0);
     if (!hosted.keyboard) lockKeyboard(); else fitKeyboard();
   });
 }
@@ -480,7 +480,24 @@ function layoutTrigger() {
   ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
   ui.trigger.setHidden_(pref("trigger") === false);
 }
-function layout() {
+// Native FlankPane (FPHost.m setKeyboardVisible): the complete viewport layout
+// runs inside one animation with the keyboard's own timing, BeginsFromCurrentState,
+// and duplicate will/did notifications keep the same target and cannot restart it.
+// Block animations are unavailable to scripts; the old begin/commit API is the
+// script-safe equivalent (PullOver-proved). Inside the animation block the
+// identity reset below is not a rendered state: only the final values animate.
+function animateViewport(seconds, change) {
+  if (!seconds) { change(); return; }
+  const view = cls("UIView");
+  view.call("beginAnimations:context:", null, null);
+  try {
+    view.call("setAnimationDuration:", seconds);
+    view.call("setAnimationCurve:", 2);              // ease out, like the keyboard
+    view.call("setAnimationBeginsFromCurrentState:", true);
+    change();
+  } finally { view.call("commitAnimations"); }
+}
+function layout(animateSeconds) {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
@@ -490,11 +507,12 @@ function layout() {
   ui.grip.setFrame_([w - 30, h - 30, 30, 30]);
   if (hosted && hosted.view) {
     const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
-    // Never reset the transform to identity first: in pump mode each call is a
-    // separate round trip, so the unscaled (full screen width) intermediate
-    // state gets rendered -- the page visibly zooms once on keyboard up/down.
-    // Bounds/centre are transform-independent in UIKit, so set them with the
-    // scale in place; k = paneW/sw stays constant through keyboard changes.
+    // 0.3.8 order restored (identity -> bounds -> centre -> scale): the presenter
+    // view needs it. The zoom flash is avoided by running the whole sequence
+    // inside animateViewport on keyboard transitions, not by dropping the reset
+    // (0.3.9 tried that and was worse on device).
+    animateViewport(animateSeconds || 0, () => {
+    hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, sw, geo.sceneH]);
     // Extended scene (see keyboardGeometry): displayed view height is
     // ch + shift; top-align then lift by shift => centre ch/2 - shift/2.
@@ -505,6 +523,7 @@ function layout() {
           keyEstimated ? "(estimated height)" : ""); }
     hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift / 2]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
+    });
   }
 }
 function sidebarApps() {
@@ -756,7 +775,7 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
 });
 // Keyboard up/down from two sources (PullOver-proved): the arbiter is told about
-// every app's keyboard, the switcher gets a frame for some. v0.3.9 heard neither
+// every app's keyboard, the switcher gets a frame for some. v0.4.0 heard neither
 // on device (no log at all), so every event logs and frame parsing accepts the
 // shapes the pump may hand back (array, {x,y,width,height}, NSValue, origin/size).
 function parseFrame(v) {
@@ -778,11 +797,14 @@ function keyboardAt(source, up, rawFrame) {
   if (!hosted || minimizedBid) return;
   if (up) {
     const real = f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
-    keyFrameH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
+    const nextH = real || Math.round(sh * 0.38);
+    if (keyFrameH === nextH && keyTop !== null) return;  // duplicate will/did: same target, no restart
+    keyFrameH = nextH;   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
     reassert("keyboard-up", true);   // writes extended sceneH + layout + fit
   } else {
+    if (!keyFrameH && keyTop === null) return;  // didHide after willHide: no final reset, no jump
     keyFrameH = 0; keyEstimated = false; keyTop = null;
     reassert("keyboard-down", true); // restores base sceneH + layout
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
