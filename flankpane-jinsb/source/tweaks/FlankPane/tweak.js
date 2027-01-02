@@ -150,12 +150,12 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // with the same scale/offset as the presentation view, so the app -- which
 // receives the full-screen keyboard frame -- lifts only its input by the
 // full overlap. Native FlankPane instead puts the app on a fixed logical
-// canvas (414x736 for 9:16; short edge 414, long edge by ratio), the system
+// canvas (430x764 for 9:16; short edge 430, long edge by ratio), the system
 // owns keyboard geometry in that canvas (FPSceneSetKeyboardDock only stores
 // the host preference), and setKeyboardVisible: relayouts the viewport once
 // per state change while the app scrolls/lifts only its input.
 //
-// JS combines both: fixed canvas (414x736 at 9:16), view scale
+// JS combines both: fixed canvas (430x764 at 9:16), view scale
 // k = paneW/canvasW, keyboard layer fitted at the SAME k (not paneW/screenW)
 // and bottom-flush with the pane. The scene frame is bottom-aligned with
 // the screen (sceneY = sh-canvasH, sceneX clamped >= 0), so the keyboard frame
@@ -169,8 +169,8 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // native duplicate will/did handling.
 function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
-  const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
+  const canvasW = ratio >= 1 ? 430 : Math.round(430 / ratio);
+  const canvasH = ratio >= 1 ? Math.round(430 * ratio) : 430;
   // Origin clamped non-negative (v0.5.2 used sceneX -6 on device; a negative
   // scene origin is a respring suspect). Bottom alignment is what makes
   // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
