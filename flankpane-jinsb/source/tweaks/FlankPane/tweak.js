@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.3) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.2";
+const VERSION = "0.9.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -195,9 +195,23 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // while living on the 414x736 canvas -- Douyin's comment bar stayed
 // covered (v0.9.0 photo). applyDisplayOverride below writes it (and
 // restores the original on handback, native referenceOriginal).
-// Remaining shift is only the JS keyboard-fit scale difference: app
-// lifts keyH*k on screen, displayed keyboard is keyH*kf tall, shift =
-// keyH*(kf-k) balances that. Scene frame never changes for
+// PullOver Pro (reference/pulloverpro.js) IS system-takeover, but only
+// because it never resizes the scene: setForeground writes fg/occluded
+// only, the app stays full-screen (W x H), presentation view and
+// keyboard layer share the SAME scale travel/W, and there is no shift
+// at all -- the app receives the full-screen keyboard frame, lifts its
+// input by keyH, and the displayed keyboard is keyH*travel/W tall, so
+// lift and keyboard match exactly. FlankPane's 9:16 pane cannot keep a
+// full-screen canvas (that pane would be screen-aspect, not 9:16), so
+// the 414x736 canvas + display override above is the closest native
+// equivalent -- and on device (v0.9.2 log) the override WAS written
+// (display override bounds 414x736, restored on unhost) yet Douyin's
+// comment bar stayed covered with shift only 7: the system did not
+// take over avoidance for the resized canvas. Safe fallback, applied
+// once per up transition and frozen across layout switches (no
+// re-bounce): shift = keyH*(kf-k) scale difference + one input-bar
+// clearance of 64 canvas pt scaled by k, travelling with the keyboard
+// via the fp.shift sync animation. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -224,7 +238,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
+  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // scale diff + input-bar clearance (above)
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
