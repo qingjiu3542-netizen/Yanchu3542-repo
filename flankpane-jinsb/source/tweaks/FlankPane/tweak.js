@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.3) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -26,13 +26,21 @@
 // Notification banner pull-down (NotificationPullFloat, default on): hook
 // SBNotificationBannerDestination appear/disappear, read the bundle id from
 // the notification request's sectionIdentifier (native FPNCBundle route),
-// attach a down-pan to the banner view; native commit rule -- downward-
+// put a transparent capture strip over the banner's lower half in our own
+// overlay window (raised above the banner only while it is up; attaching
+// pans to the banner view/superviews never received touches on device,
+// v0.7.0-v0.7.2 -- the touch layer is another window/system gesture).
+// Native hooks BNContentViewController _handlePan: itself, so it never
+// blocks taps; the strip covers only the lower half (upper-half taps stay
+// native), a tap on the strip removes it at once so the next tap is
+// native, and it is removed on banner disappear / 6s timeout. Native
+// commit rule -- downward-
 // dominant pan released at >= 24pt -- dismisses the banner and opens that
 // app in the pane. Anything unrecognised just logs; banners stay native.
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.2";
+const VERSION = "0.7.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -59,6 +67,7 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
 let notifBanner = null;               // { bid, destination, presentable } while a banner is up
+let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -570,6 +579,15 @@ function build() {
   gesture("UITapGestureRecognizer", "fp-trigger", ui.trigger);
   gesture("UIPanGestureRecognizer", "fp-trigger-pan", ui.trigger);
 
+  // Notification pull capture strip: lower half of the banner, in our own
+  // window. Black 0.012 (hit-testable in the pass-through window, invisible).
+  ui.notifCapture = cls("UIView").alloc().initWithFrame_([0, 0, sw, 44]);
+  ui.notifCapture.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.012));
+  ui.notifCapture.setHidden_(true);
+  win.addSubview_(ui.notifCapture);
+  gesture("UIPanGestureRecognizer", "fp-notif-pull", ui.notifCapture);
+  gesture("UITapGestureRecognizer", "fp-notif-tap", ui.notifCapture);
+
   layoutTrigger();
   win.setHidden_(!enabled || pref("trigger") === false && !openBid);
   log("FlankPane: window built", sw + "x" + sh);
@@ -587,6 +605,7 @@ function raiseAreas() {
   ui.window.bringSubviewToFront_(ui.areaTop);
   ui.window.bringSubviewToFront_(ui.areaBottom);
   if (ui.trigger) ui.window.bringSubviewToFront_(ui.trigger);
+  if (ui.notifCapture) ui.window.bringSubviewToFront_(ui.notifCapture);
 }
 function paintTrigger() {
   if (!ui || !ui.trigger) return;
@@ -899,6 +918,7 @@ function onPan(g, kind) {
 }
 function gestured(name, g) {
   if (name === "fp-notif-pull") onNotifPull(g);
+  else if (name === "fp-notif-tap") onNotifTap();
   else if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
   else if (name === "fp-area-top" || name === "fp-area-bottom") minimizePane();
@@ -1085,43 +1105,62 @@ function bannerViewOf(destination, presentable) {
   return { view: null, via: "none (presentable " + classNameOf(presentable) +
            ", vc " + classNameOf(vc) + ")" };
 }
-function attachNotifPull(view) {
-  // v0.7.1 device: view found via notificationVC.view but the pull never
-  // fired -- that view is likely not the touch-receiving layer (the banner
-  // container above it owns the system pan, which cancels/excludes ours).
-  // Gesture recognizers on ANCESTORS still receive touches that land in
-  // descendants, so attach the same-named pan to the view AND every
-  // superview up the chain (bounded, stop below the window). First commit
-  // clears notifBanner, so duplicate pans on one touch cannot double-open.
-  let levels = 0, cur = view;
-  for (let depth = 0; cur && depth < 8; depth++) {
-    if (/Window/.test(classNameOf(cur))) break;
-    if (usableView(cur)) {
-      let attached = false;
-      const existing = has(cur, "gestureRecognizers")
-        ? quiet(() => cur.gestureRecognizers()) : null;
-      each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
-      if (!attached) {
-        if (has(cur, "setUserInteractionEnabled:"))
-          quiet(() => cur.setUserInteractionEnabled_(true));
-        const g = quiet(() => gesture("UIPanGestureRecognizer", "fp-notif-pull", cur));
-        if (g) {
-          // Never swallow the banner's own touches, never delay them: the
-          // system pan/tap must keep working exactly as native.
-          if (has(g, "setCancelsTouchesInView:"))
-            quiet(() => g.setCancelsTouchesInView_(false));
-          if (has(g, "setDelaysTouchesBegan:"))
-            quiet(() => g.setDelaysTouchesBegan_(false));
-          if (has(g, "setDelaysTouchesEnded:"))
-            quiet(() => g.setDelaysTouchesEnded_(false));
-          levels++;
-        }
-      } else levels++;
-    }
+function bannerFrameInWindow(view) {
+  // Accumulate frame origins up the superview chain (each frame is in its
+  // parent's coordinates). Only trust a plausible banner rect.
+  let f = view && has(view, "frame") ? parseFrame(quiet(() => view.frame())) : null;
+  if (!f) return null;
+  let cur = has(view, "superview") ? quiet(() => view.superview()) : null;
+  for (let depth = 0; cur && depth < 8 && !/Window/.test(classNameOf(cur)); depth++) {
+    const pf = has(cur, "frame") ? parseFrame(quiet(() => cur.frame())) : null;
+    if (pf) { f = [f[0] + pf[0], f[1] + pf[1], f[2], f[3]]; }
     cur = has(cur, "superview") ? quiet(() => cur.superview()) : null;
   }
-  log("FlankPane: notification pull pan attached at", levels, "level(s)");
-  return levels > 0;
+  const [sw] = screenSize();
+  if (!(f[2] > sw * 0.5 && f[3] >= 40 && f[3] <= 180 && f[1] >= 0 && f[1] < 240))
+    return null;
+  return f.map(n => Math.round(n));
+}
+function hideNotifCapture(reason) {
+  notifCaptureToken++;
+  if (!ui || !ui.notifCapture) return;
+  const was = notifCaptureShown; notifCaptureShown = false;
+  ui.notifCapture.setHidden_(true);
+  ui.window.setWindowLevel_(100);       // back below CC/NC/CoverSheet
+  if (!enabled || (pref("trigger") === false && !openBid)) ui.window.setHidden_(true);
+  if (was) log("FlankPane: notification capture strip removed (" + reason + "), level 100");
+}
+function showNotifCapture(view) {
+  if (!ui || !ui.notifCapture) return false;
+  const [sw] = screenSize();
+  const bf = bannerFrameInWindow(view);
+  // Lower half only: upper-half taps stay native (native hooks the system
+  // pan itself and blocks nothing). Fallback rect if geometry unreadable.
+  const strip = bf ? [bf[0], bf[1] + Math.round(bf[3] / 2), bf[2], Math.round(bf[3] / 2)]
+                   : [12, 64, sw - 24, 48];
+  ui.notifCapture.setFrame_(strip);
+  ui.notifCapture.setHidden_(false); notifCaptureShown = true;
+  ui.window.setHidden_(false);
+  ui.window.setWindowLevel_(2500);      // above the banner window, only while up
+  ui.window.bringSubviewToFront_(ui.notifCapture);
+  const token = ++notifCaptureToken, shownAt = Date.now();
+  const expire = () => { try {
+    if (token !== notifCaptureToken || !notifBanner) return;
+    const left = 6000 - (Date.now() - shownAt);
+    if (left > 250) { after(left / 1000, expire); return; }  // never early
+    notifBanner = null; hideNotifCapture("timeout");
+  } catch (e) { log("FlankPane capture timeout:", String(e)); } };
+  after(6, expire);
+  log("FlankPane: notification capture strip", strip.join(","),
+      bf ? "(banner " + bf.join(",") + ")" : "(fallback rect)", "level 2500");
+  return true;
+}
+function onNotifTap() {
+  // A tap cannot be forwarded to the banner, so remove the strip at once:
+  // only this tap is lost, the next one reaches the banner natively.
+  log("FlankPane: notification capture tap; strip removed, tap banner again for native");
+  notifBanner = null;
+  hideNotifCapture("tap");
 }
 function onBannerAppear(destination, presentable) {
   if (pref("notificationPull") === false) return;
@@ -1133,18 +1172,19 @@ function onBannerAppear(destination, presentable) {
   log("FlankPane: notification banner", bid,
       found.view ? "(pull down to float; view " + classNameOf(found.view) +
                    " via " + found.via + ")"
-                 : "(no banner view; " + found.via + "; retrying)");
-  if (found.view) { attachNotifPull(found.view); return; }
-  // The banner view may not be in the hierarchy yet at appear time: retry
-  // once shortly after, only if this banner is still the current one.
+                 : "(no banner view; " + found.via + "; capture fallback)");
+  showNotifCapture(found.view);
+  if (found.view) return;
+  // Geometry may settle shortly after appear: refine the strip once.
   after(0.35, () => {
     try {
       if (!notifBanner || notifBanner.presentable !== presentable) return;
       const retry = bannerViewOf(destination, presentable);
-      log("FlankPane: notification banner retry", bid,
-          retry.view ? "(view " + classNameOf(retry.view) + " via " + retry.via + ")"
-                     : "(still no banner view; " + retry.via + ")");
-      if (retry.view) attachNotifPull(retry.view);
+      if (retry.view) {
+        log("FlankPane: notification banner retry", bid,
+            "(view " + classNameOf(retry.view) + " via " + retry.via + ")");
+        showNotifCapture(retry.view);
+      }
     } catch (e) { log("FlankPane banner retry:", String(e)); }
   });
 }
@@ -1155,7 +1195,7 @@ function onNotifPull(g) {
   const view = has(g, "view") ? quiet(() => g.view()) : null;
   const t = quiet(() => g.translationInView_(view)) || [0, 0];
   const x = Number(t[0]) || 0, y = Number(t[1]) || 0;
-  // Diagnostics (v0.7.2): v0.7.1's pull never fired on device with no log
+  // Diagnostics (v0.7.3): v0.7.1's pull never fired on device with no log
   // at all, so every phase logs -- began/ended/cancelled always, changed
   // only when dy moves >= 12pt since the last log (no log spam).
   if (state === 1) { notifPullLoggedDy = y;
@@ -1178,6 +1218,7 @@ function onNotifPull(g) {
   const bid = notifBanner.bid, destination = notifBanner.destination,
         presentable = notifBanner.presentable;
   notifBanner = null;
+  hideNotifCapture("pull-down commit");
   log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
   // Dismiss the banner first (native _dismissPresentable:withReason:
   // animated:userInfo:), then open after a settle tick so presenter
@@ -1198,7 +1239,8 @@ hook("SBNotificationBannerDestination", "presentableDidAppearAsBanner:",
 hook("SBNotificationBannerDestination", "presentableDidDisappearAsBanner:withReason:",
      (self, orig, presentable, reason) => {
        orig(presentable, reason);
-       try { if (notifBanner && notifBanner.presentable === presentable) notifBanner = null; }
+       try { if (notifBanner && notifBanner.presentable === presentable) {
+               notifBanner = null; hideNotifCapture("banner disappeared"); } }
        catch (e) { log("FlankPane banner disappear:", String(e)); }
      });
 // Control Center / Notification Center coming up: the pane window (level 100)
