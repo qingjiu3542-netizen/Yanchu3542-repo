@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.8";
+const VERSION = "1.6.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -937,6 +937,19 @@ function build() {
   gesture("UIPanGestureRecognizer", "fp-area-move", ui.areaBottom);
   gesture("UIPinchGestureRecognizer", "fp-area-pinch", ui.areaTop);
   gesture("UIPinchGestureRecognizer", "fp-area-pinch", ui.areaBottom);
+  // Native corner resize (FPHost cornerButtons + moveWindow:): four 36x36
+  // handles centred on the rounded-corner arc points, long-press .35s
+  // (allowableMovement 18), then drag = centre-anchored proportional
+  // resize (distance from pane centre / start distance). Bottom-corner
+  // tap side-hang is native too but not part of this gesture set.
+  ui.corners = [];
+  for (let i = 0; i < 4; i++) {
+    const c = cls("UIView").alloc().initWithFrame_([0, 0, 36, 36]);
+    c.setHidden_(true); win.addSubview_(c); ui.corners.push(c);
+    const hold = gesture("UILongPressGestureRecognizer", "fp-corner-" + i, c);
+    quiet(() => hold.setMinimumPressDuration_(0.35));
+    quiet(() => hold.setAllowableMovement_(18));
+  }
   paintAreas();
 
   ui.backdrop = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
@@ -997,6 +1010,7 @@ function build() {
 function setChromeVisible(v) {
   if (!ui || !ui.areaTop) return;
   ui.areaTop.setHidden_(!v); ui.areaBottom.setHidden_(!v);
+  (ui.corners || []).forEach(c => c.setHidden_(!v));
 }
 // Up/down areas are window siblings of the pane; the pane (and its hosted
 // presentation view) must never bury them. Re-raise after host/layout/
@@ -1005,6 +1019,7 @@ function raiseAreas() {
   if (!ui || !ui.areaTop) return;
   ui.window.bringSubviewToFront_(ui.areaTop);
   ui.window.bringSubviewToFront_(ui.areaBottom);
+  (ui.corners || []).forEach(c => ui.window.bringSubviewToFront_(c));
   if (ui.trigger) ui.window.bringSubviewToFront_(ui.trigger);
   if (ui.notifCapture) ui.window.bringSubviewToFront_(ui.notifCapture);
 }
@@ -1031,6 +1046,10 @@ function paintAreas() {
   };
   paint(ui.areaTop, "systemPurpleColor");
   paint(ui.areaBottom, "systemOrangeColor");
+  // Native corner debug paint: systemOrange .20; off = black .012.
+  (ui.corners || []).forEach(c => c.setBackgroundColor_(debug
+    ? color("systemOrangeColor").colorWithAlphaComponent_(0.20)
+    : color("blackColor").colorWithAlphaComponent_(0.012)));
 }
 function layoutTrigger() {
   if (!ui) return;
@@ -1083,6 +1102,15 @@ function layout() {
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
     ui.areaTop.setFrame_([x + (w - aw) / 2, y, aw, ah]);
     ui.areaBottom.setFrame_([x + (w - aw) / 2, y + h - ah, aw, ah]);
+  }
+  if (ui.corners) {                    // native 36pt arc handles
+    const radius = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
+    const inset = radius * (1 - Math.SQRT1_2);
+    ui.corners.forEach((c, i) => {
+      const cx = (i % 2) ? x + w - inset : x + inset;
+      const cy = i >= 2 ? y + h - inset : y + inset;
+      c.setFrame_([cx - 18, cy - 18, 36, 36]);
+    });
   }
   if (hosted && hosted.view) {
     const cw = w, ch = h, geo = keyboardGeometry(), k = geo.k;
@@ -1869,10 +1897,21 @@ function onPan(g, kind) {
     return;
   }
   if (!frame) return;
-  const isHold = kind.indexOf("-hold") > 0;
+  const isCorner = kind.indexOf("fp-corner-") === 0;
+  const isHold = kind.indexOf("-hold") > 0 || isCorner;
   if (state === 1) {
-    drag = { kind, f: frame.slice(),
-             start: quiet(() => g.locationInView_(ui.window)) || null };
+    const start = quiet(() => g.locationInView_(ui.window)) || null;
+    drag = { kind, f: frame.slice(), start };
+    if (isCorner) {                    // native resizeCenter/startDistance
+      const lift = keyboardGeometry().lift;
+      drag.center = [frame[0] + frame[2] / 2, frame[1] - lift + frame[3] / 2];
+      drag.lift = lift;
+      drag.startDistance = Math.max(1, start
+        ? Math.hypot(start[0] - drag.center[0], start[1] - drag.center[1]) : 1);
+      log("FlankPane: corner long-press resize", kind,
+          "36pt handle .35s centre-anchored startDistance",
+          Math.round(drag.startDistance));
+    }
     return;
   }
   if (!drag || drag.kind !== kind) return;
@@ -1892,6 +1931,16 @@ function onPan(g, kind) {
     const scale = Number(quiet(() => g.scale())) || 1;
     const w = Math.round(Math.min(Math.max(f[2] * scale, 160), sw, sh / ratio));
     frame = frameForWidth(cx - w / 2, cy - w * ratio / 2, w);
+  } else if (isCorner) {
+    // Native moveWindow: resizing: factor = distance/startDistance,
+    // scale clamped .35..viewport limit, centre anchored, 9:16 kept.
+    const ratio = paneRatio(), loc = quiet(() => g.locationInView_(ui.window));
+    const distance = loc ? Math.hypot(loc[0] - drag.center[0], loc[1] - drag.center[1]) : drag.startDistance;
+    const maxW = Math.min(sw, Math.round(sh / ratio));
+    const w = Math.round(Math.min(Math.max(f[2] * distance / drag.startDistance, 160), maxW));
+    const h = Math.round(w * ratio);
+    frame = [Math.round(Math.min(Math.max(drag.center[0] - w / 2, 0), sw - w)),
+             Math.round(Math.min(Math.max(drag.center[1] - h / 2 + drag.lift, 0), sh - h)), w, h];
   } else {                            // fp-resize (kept): aspect, dominant axis
     const ratio = paneRatio();
     const dw = Math.abs(t[0]) >= Math.abs(t[1]) / ratio ? t[0] : t[1] / ratio;
@@ -1904,7 +1953,7 @@ function onPan(g, kind) {
     drag = null;
     // typing frame is full screen: drag/resize must not overwrite frame9
     saveFrame();
-    reassert(kind === "fp-area-pinch" || kind === "fp-resize" ? "resize-end" : "drag-end");
+    reassert(kind === "fp-area-pinch" || kind === "fp-resize" || isCorner ? "resize-end" : "drag-end");
   }
 }
 function gestured(name, g) {
@@ -2534,11 +2583,11 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
     from: oldKeys, keyH: (sync && sync.keyH) || keyFrameH }, true);
   const delta = geo.lift - oldLift;
   if (ui && Math.abs(delta) > 0.5) {
-    [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean).forEach(v =>
+    [ui.pane, ui.areaTop, ui.areaBottom, ...(ui.corners || [])].filter(Boolean).forEach(v =>
       layerAnim(v, "fp.kblift", "transform.translation.y", delta, 0, dur, 10));  // soft spring, keyboard duration kept
     const gen = keyboardVisualGeneration;
     after(dur + 0.05, () => { if (gen === keyboardVisualGeneration && ui)
-      [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean)
+      [ui.pane, ui.areaTop, ui.areaBottom, ...(ui.corners || [])].filter(Boolean)
         .forEach(v => clearLayerAnims(v, ["fp.kblift"])); });
   }
   log("FlankPane: keyboard", on ? "normal bottom, chat flush kbTop" : "hidden, pane back to saved position",
