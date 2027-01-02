@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.6.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.6.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -26,7 +26,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.5";
+const VERSION = "0.6.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -45,6 +45,7 @@ let updatingSettings = false;          // our own updateSettings, not the system
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
+let paneClosing = false;               // minimize animation in flight: keep-alive must not re-show
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
 let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
@@ -454,6 +455,9 @@ function clearLayerAnims(view, keys) {
 }
 function animatePaneIn() {
   if (!ui) return;
+  paneClosing = false;
+  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+  ui.pane.setAlpha_(1);                  // undo minimize end-state before showing
   const token = ++paneAnimToken;
   layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
   layerAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.5);
@@ -464,10 +468,22 @@ function animatePaneIn() {
 function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
+  paneClosing = true;
   layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3);
   layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.3);
-  after(0.32, () => { if (ui) clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
-                      if (token === paneAnimToken) done(); });
+  after(0.32, () => {
+    if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
+    // Native cancelPresentationAnimation hides the panel BEFORE resetting
+    // alpha/transform (inside a no-actions transaction). Clearing the layer
+    // animations first snapped the model back to alpha 1 / identity scale
+    // for one frame -- the minimize flash. Hide + pin alpha 0 first, only
+    // then clear animations and unhost; transform is never restored while
+    // visible.
+    ui.pane.setHidden_(true); setChromeVisible(false);
+    ui.pane.setAlpha_(0);
+    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+    done();
+  });
 }
 
 // ---- window, trigger, sidebar, pane ----
@@ -802,8 +818,8 @@ function closePane() {
   // Clear openBid BEFORE teardown: hooks firing during unhost must not
   // see stale state fighting the next hosted app.
   openBid = null; resetKeyboardState();
+  if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }  // hide BEFORE unhost: presenter teardown must not flash content
   inTurn(unhost);
-  if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }
   log("FlankPane: closed");
 }
 
@@ -898,7 +914,7 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 // re-shows our window/pane if anything hid them while a pane is open.
 if (typeof every === "function") every(3, () => {
   try {
-    if (ui && enabled && openBid) {
+    if (ui && enabled && openBid && !paneClosing) {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
     reassert("keep-alive");
