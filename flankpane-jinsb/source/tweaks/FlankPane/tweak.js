@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.3";
+const VERSION = "1.5.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -595,15 +595,17 @@ function host(bid, scene) {
   log("FlankPane: host step layout done");
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
-  log("FlankPane: host step lockKeyboard");
-  lockKeyboard();
-  log("FlankPane: host step lock done");
+  // Defer keyboard-focus lock past the opening motion: focus/scene
+  // churn on the main thread mid-expand is a visible frame drop, and
+  // no input can be tapped usefully in the first .25s anyway.
+  const hl = hosted;
+  after(0.25, () => { if (hosted === hl) { lockKeyboard(); log("FlankPane: host step lock done (deferred)"); } });
   pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
-  after(0.8, () => { if (hosted === hh) reassert("open"); }); // after .70s opening: reassert mid-animation stutters
+  after(0.68, () => { if (hosted === hh) reassert("open"); }); // after .58s opening: reassert mid-animation stutters
   if (pendingNotifResponse && pendingNotifResponse.bid === bid)
-    after(0.35, () => { try { submitNotifResponse(); }
+    after(0.65, () => { try { submitNotifResponse(); }
                         catch (e) { log("FlankPane notif submit:", String(e)); } });
   return true;
 }
@@ -724,8 +726,21 @@ function paneOriginGeometry() {
 function paneRadius() {
   return Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
 }
+function setPaneRasterize(on) {
+  // Rasterize the whole pane subtree during open/close motion: one GPU
+  // texture scaled/translated per frame instead of re-compositing the
+  // hosted remote view + launch cover + three rounded clips (offscreen
+  // passes) every frame. Scalars only, safe through the bridge; turned
+  // back off on settle so live content is never left on a stale cache.
+  if (!ui || !ui.pane) return;
+  safe("pane rasterize", () => {
+    if (on) ui.pane.layer().setRasterizationScale_(Number(device.scale) || 3);
+    ui.pane.layer().setShouldRasterize_(on);
+  });
+}
 function animatePaneIn() {
-  // v1.5.1-safe timing/curve retained (.70s curve 8); only the start
+  // v1.5.1-safe curve retained (curve 8, .70s->.58s in v1.5.4:
+  // fewer frames under load reads smoother); only the start
   // rect changes: icon-sized at the icon centre, corner radius morphing
   // from the icon's visual 13pt (13/scale in model units) to pane radius.
   // Layer-only CABasicAnimation; no v1.5.0 curves/settle, no CASpring.
@@ -741,44 +756,47 @@ function animatePaneIn() {
   // puts the shadow on a separate silhouette layer; JS equivalent is
   // shadow off during motion, restored when it settles.
   safe("shadow suspend", () => ui.pane.layer().setShadowOpacity_(0));
+  setPaneRasterize(true);
   ui.pane.setAlpha_(1);
   const token = ++paneAnimToken;
   const g = paneOriginGeometry(), radius = paneRadius();
   const cornerFrom = g.icon ? Math.round(13 / g.scale * 10) / 10 : radius;
-  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", g.scale, 1, 0.7, 8);
-  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", g.tx, 0, 0.7, 8);
-  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", g.ty, 0, 0.7, 8);
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", g.scale, 1, 0.58, 8);
+  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", g.tx, 0, 0.58, 8);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", g.ty, 0, 0.58, 8);
   // Corner morph on the pane layer only: animating launchCover's
   // cornerRadius too doubled the offscreen clip pass per frame; the
   // cover scales with the pane so its corners morph visually anyway.
   if (g.icon)
-    layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.7, 8);
-  log(g.icon ? "FlankPane: launch opening icon expand .70s scale " + g.scale.toFixed(3) +
+    layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.58, 8);
+  log(g.icon ? "FlankPane: launch opening icon expand .58s scale " + g.scale.toFixed(3) +
         " corner morph " + cornerFrom + "->" + radius + " spring overshoot"
-      : "FlankPane: launch opening corner pop .70s scale .01 from bottom-right spring overshoot");
-  after(0.75, () => { if (token === paneAnimToken && ui) {
+      : "FlankPane: launch opening corner pop .58s scale .01 from bottom-right spring overshoot");
+  after(0.63, () => { if (token === paneAnimToken && ui) {
     paneAnimating = false;
+    setPaneRasterize(false);
     clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty", "fp.appear.corner"]);
     applyNativeShadow();               // shadow back once motion settles
   } });
 }
-function animatePaneOut(done) {          // minimize: shrink back to icon + fade, .38s
+function animatePaneOut(done) {          // minimize: shrink back to icon + fade, .32s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true; paneAnimating = true;
   safe("shadow suspend", () => ui.pane.layer().setShadowOpacity_(0)); // see animatePaneIn
+  setPaneRasterize(true);
   const g = paneOriginGeometry(), radius = paneRadius();
   const cornerTo = g.icon ? Math.round(13 / g.scale * 10) / 10 : radius;
-  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, g.scale, 0.38, 9);
+  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, g.scale, 0.32, 9);
   if (g.icon) {
-    layerAnim(ui.pane, "fp.min.tx", "transform.translation.x", 0, g.tx, 0.38, 9);
-    layerAnim(ui.pane, "fp.min.ty", "transform.translation.y", 0, g.ty, 0.38, 9);
-    layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.38, 9);
-    log("FlankPane: minimize icon shrink .38s scale " + g.scale.toFixed(3) +
+    layerAnim(ui.pane, "fp.min.tx", "transform.translation.x", 0, g.tx, 0.32, 9);
+    layerAnim(ui.pane, "fp.min.ty", "transform.translation.y", 0, g.ty, 0.32, 9);
+    layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.32, 9);
+    log("FlankPane: minimize icon shrink .32s scale " + g.scale.toFixed(3) +
         " corner morph " + radius + "->" + cornerTo);
   }
-  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.38, 9);
-  after(0.4, () => {
+  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.32, 9);
+  after(0.35, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
     // Hide before unhosting so teardown never flashes content; model
     // transform/alpha already sit at the end state, nothing snaps back
@@ -788,6 +806,7 @@ function animatePaneOut(done) {          // minimize: shrink back to icon + fade
     clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.tx", "fp.min.ty",
                               "fp.min.corner", "fp.min.opacity"]);
     paneAnimating = false;
+    setPaneRasterize(false);
     done();
   });
 }
@@ -941,7 +960,7 @@ function build() {
   paintTrigger();
   ui.trigger.setClipsToBounds_(true);
   win.addSubview_(ui.trigger);
-  gesture("UITapGestureRecognizer", "fp-trigger", ui.trigger);
+  // Trigger is swipe-in only (Perez): no tap recognizer on the strip.
   gesture("UIPanGestureRecognizer", "fp-trigger-pan", ui.trigger);
 
   // Notification pull capture strip: whole banner, in our own
@@ -1363,7 +1382,6 @@ function onPan(g, kind) {
 function gestured(name, g) {
   if (name === "fp-notif-pull") onNotifPull(g);
   else if (name === "fp-notif-tap") onNotifTap();
-  else if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
   else if (name === "fp-area-top" || name === "fp-area-bottom") {
     if (Date.now() < notifSuppressAreaUntil)
