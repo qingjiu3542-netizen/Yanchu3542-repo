@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.2";
+const VERSION = "1.6.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1264,11 +1264,31 @@ let appPanelShown = false, appPanelBids = [], appSearchText = "", appSearchField
 function isRealAppId(bid) {
   // Only real launchable apps in the four-grid picker: reject extension /
   // widget / service bundle ids that allApplications also enumerates.
+  // Device photo v1.6.2: duplicate 家庭/钱包 plus placeholder-icon services
+  // (截屏/旁白/近距离读卡器...) leaked through the old segment list.
   if (!/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(bid)) return false;
+  const low = bid.toLowerCase(), segs = low.split(".");
   const bad = ["appex","widget","widgets","extension","extensions","intents","intent",
     "share","notification","notifications","watch","clip","sticker","stickers",
-    "keyboard","fileprovider","spotlight","siri","springboard","backboardd"];
-  return !bid.toLowerCase().split(".").some(seg => bad.includes(seg));
+    "keyboard","fileprovider","spotlight","siri","springboard","backboardd",
+    "service","services","daemon","agent","helper","plugin","xpc","uiservice",
+    "screenshot","voiceover","accessibility","continuity","proximity"];
+  if (segs.some(seg => bad.includes(seg))) return false;
+  // Compound service ids hide the marker inside a segment
+  // (HomeUIService, PassbookUIService, ScreenshotServicesService...).
+  if (/(uiservice|serviceservice|serviceui|daemon|helperapp)$/.test(segs[segs.length - 1])) return false;
+  return true;
+}
+function isRealAppPath(path) {
+  // Real installed apps live in /Applications (system) or the app container
+  // (user/sideloaded). System services live under /System/Library,
+  // /usr/libexec etc. and carry placeholder wireframe icons.
+  if (!path) return true;               // unknown: other checks decide
+  const p = String(path);
+  if (!p.includes(".app")) return false;
+  return p.includes("/Applications/") || p.includes("/System/Applications/") ||
+    p.includes("/containers/Bundle/Application/") ||
+    p.includes("/private/var/containers/");
 }
 function allApps() {
   const found = new Map();
@@ -1278,16 +1298,35 @@ function allApps() {
     if (!isRealAppId(bid) || found.has(bid)) return;
     const type = obj ? probe(obj, "applicationType") : null;
     if (type && type !== "System" && type !== "User") return;   // Internal/extension etc.
-    if (obj && (probe(obj, "isHidden") || probe(obj, "isPlaceholder") ||
-                probe(obj, "isRemoved"))) return;
-    name = String(name || "");
-    if (!name || name === bid) name = appName(bid);
+    // Placeholder / hidden / non-launchable entries (wireframe icons in
+    // the v1.6.2 photo) -- probe every flag the object offers.
+    if (obj) {
+      for (const flag of ["isHidden", "isPlaceholder", "isRemoved", "isRestricted",
+                          "isLaunchProhibited", "isWebApplication", "isNewsstand",
+                          "isFolder", "isDownloading", "isAppClip", "isWatchKitApp"])
+        if (probe(obj, flag)) return;
+      for (const flag of ["isInstalled", "isLaunchable", "launchable"])
+        if (probe(obj, flag) === false) return;
+      const path = probe(obj, "bundlePath") ||
+        (probe(obj, "bundleURL") && String(probe(obj, "bundleURL")));
+      if (path && !isRealAppPath(path)) return;   // system service, not an app
+    }
+    name = String(name || "").trim();
+    if (!name || name === bid) name = String(appName(bid) || "").trim();
     if (!name || name === bid) return;                          // no real display name: not an app
-    if (!iconOf(bid)) return;                                   // no app icon: not a launchable app
+    const icon = iconOf(bid);
+    if (!icon) return;                                          // no app icon: not a launchable app
+    // Placeholder-icon tell: asset name mentions placeholder/generic.
+    const asset = quiet(() => icon.imageAsset && icon.imageAsset() &&
+      icon.imageAsset().assetName && icon.imageAsset().assetName());
+    if (asset && /placeholder|generic|defaulticon/i.test(String(asset))) return;
     const sysFlag = obj ? probe(obj, "isSystemApplication") : null;
     const system = type ? type === "System"
       : (sysFlag !== null && sysFlag !== undefined ? !!sysFlag : bid.indexOf("com.apple.") === 0);
-    found.set(bid, { bid, name, system });
+    // Canonical-id score for name dedupe: fewer/shorter segments win
+    // (com.apple.Home beats com.apple.Home.HomeUIService duplicates).
+    const score = bid.split(".").length * 100 + bid.length;
+    found.set(bid, { bid, name, system, score });
   };
   safe("all apps SB", () => {
     const ctrl = cls("SBApplicationController").sharedInstance();
@@ -1306,7 +1345,15 @@ function allApps() {
   });
   // Fallback: pinned/recents are always listable (same real-app filter).
   [...pinnedApps(), ...String(pref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null, null));
-  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+  // Dedupe by display name within system/user (家庭 x3, 钱包 x4 in the
+  // photo): keep the most canonical bundle id for each name.
+  const byName = new Map();
+  for (const a of found.values()) {
+    const key = (a.system ? "sys:" : "user:") + a.name.toLowerCase().replace(/\s+/g, "");
+    const prev = byName.get(key);
+    if (!prev || a.score < prev.score) byName.set(key, a);
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 function appCell(parent, app, x, y, idx) {
   const bid = app.bid;
@@ -1344,16 +1391,19 @@ function showAppPanel(query) {
   each(ui.appPanel.subviews(), sub => sub.removeFromSuperview());
   ui.appPanel.addSubview_(settingLabel("添加应用", [16, 12, 120, 28], 18, 0));
   // Settings gear lives inside the four-grid panel (Perez), not on rail.
-  const gearBtn = settingButton("设置", [w - 132, 10, 56, 32], "fp-settings");
+  // Gear + label side by side (v1.6.2 gear overlapped the centred text):
+  // empty button, icon left, label in its own frame right of the icon.
+  const gearBtn = settingButton("", [w - 148, 10, 72, 32], "fp-settings");
   const gearImg = quiet(() => cls("UIImage").call("systemImageNamed:", "gearshape.fill"));
   if (gearImg) {
-    const gi = cls("UIImageView").alloc().initWithFrame_([6, 6, 20, 20]);
+    const gi = cls("UIImageView").alloc().initWithFrame_([8, 7, 18, 18]);
     gi.setImage_(gearImg);
     quiet(() => gi.setTintColor_(color("labelColor")));
     gi.setContentMode_(1);
     gi.setUserInteractionEnabled_(false);
     gearBtn.addSubview_(gi);
   }
+  gearBtn.addSubview_(settingLabel("设置", [30, 2, 38, 28], 16, 1));
   ui.appPanel.addSubview_(gearBtn);
   ui.appPanel.addSubview_(settingButton("关闭", [w - 68, 10, 52, 32], "fp-apps-close"));
   appSearchField = cls("UITextField").alloc().initWithFrame_([16, 48, w - 32, 36]);
