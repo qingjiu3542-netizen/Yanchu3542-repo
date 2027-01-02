@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.2";
+const VERSION = "1.4.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -76,7 +76,7 @@ let keyboardShowPending = false, keyboardHidePending = false; // native pending 
 let keyDownToken = 0, lastIgnoredKeyH = 0; // layout-switch freeze only (on 0.7.9 baseline)
 let keyboardFull = false, frame9 = null, kbShapeToken = 0; // typing: literal full-screen pane; frame9 = saved 9:16 frame
 let kbTransitioning = false, kbHandoffFrom = null, keysFitToken = 0; // shape handoff in flight
-let exactKeyWin = null, appliedShift = 0;               // didPresent exact independent keyboard window (down check)
+let exactKeyWin = null, appliedShift = 0, appliedLift = 0;               // didPresent exact independent keyboard window (down check)
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
@@ -254,14 +254,20 @@ function keyboardGeometry() {
   // the pane (kf=1, kbBottom=sh, kbTop=sh-keyH). Pane stays 9:16; hosted content does NOT avoid/move at all (shift=0)
   // (v1.3.8's fitted-below-pane + double-counted shift pushed it off
   // the pane top with a large empty band, Perez photo).
+  const paneBottom = frame ? frame[1] + frame[3] : c.sh;
   const kf = 1;
   const kbBottom = c.sh;
   const kbTop = kbBottom - keyFrameH;
   const shift = 0;  // content never moves inside the pane
-  // Perez v1.4.2: no pane lift / no flush avoidance at all. Keyboard is
-  // the normal full-width system keyboard at the screen bottom; the
-  // 9:16 pane and its content stay exactly where they are.
-  return { ...c, keyH: keyFrameH, k, kf, shift, overlap, kbTop, kbBottom,
+  // Perez v1.4.3 photo: chat box flush with kbTop, no empty band.
+  // App already lifts input inside canvas by overlap (display
+  // overlap*k), so subtract it (v1.4.0 double-counted -> gap).
+  // lift = (paneBottom - overlap*k) - kbTop; may be negative.
+  // After lift: inputBottom - lift == kbTop exactly.
+  const appLift = overlap * k;
+  const inputBottom = paneBottom - appLift;
+  const lift = keyFrameH ? inputBottom - kbTop : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -540,7 +546,7 @@ function resetKeyboardState() {
   keyboardShowPending = false; keyboardHidePending = false;
   keyboardVisualGeneration++;          // invalidate any pending settle timer
   keyDownToken++; lastIgnoredKeyH = 0;
-  keyboardFull = false; frame9 = null; kbShapeToken++; kbTransitioning = false; kbHandoffFrom = null; keysFitToken++; appliedShift = 0;
+  keyboardFull = false; frame9 = null; kbShapeToken++; kbTransitioning = false; kbHandoffFrom = null; keysFitToken++; appliedShift = 0; appliedLift = 0;
   keyFrameH = 0; keyEstimated = false; keyTop = null; exactKeyWin = null;
 }
 function host(bid, scene) {
@@ -856,7 +862,7 @@ function layout() {
   // applied keyboard shift or hosted app changing still lays out.
   const geo0 = keyboardGeometry();
   const sig = frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
-              "|shift" + Math.round(geo0.shift) + "|" +
+              "|shift" + Math.round(geo0.shift) + "|lift" + Math.round(geo0.lift) + "|" +
               (hosted ? hosted.bid : "");
   if (sig === lastLayoutSig) {
     // The system can reset the presentation view's bounds/centre after
@@ -880,7 +886,7 @@ function layout() {
   }
   lastLayoutSig = sig;
   const [x, frameY, w, h] = frame, [sw] = screenSize();
-  const y = frameY;  // pane never moves for the keyboard
+  const y = frameY - geo0.lift;  // pane lifts so chat box flush kbTop; frame stays saved
   ui.pane.setFrame_([x, y, w, h]);
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
@@ -1780,23 +1786,34 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
   // window stays normal full-width at screen bottom. Layout switches freeze keyFrameH, so
   // shift/fit are unchanged and nothing bounces.
   if (!hosted || !frame) return false;
-  const oldShift = appliedShift;
+  const oldShift = appliedShift, oldLift = appliedLift;
   const oldKeys = keysValues ? keysValues.slice() : null;
   const geo = keyboardGeometry();
   if (fitOnly) { fitKeyboard(keyWin, { up: !!on, keyH: (sync && sync.keyH) || keyFrameH }, !!keyWin); return true; }
   lastLayoutSig = "";
   layout();
-  appliedShift = geo.shift;
+  appliedShift = geo.shift; appliedLift = geo.lift;
   const dur = sync && sync.duration > 0.05 && sync.duration <= 1
     ? sync.duration : (lastKeyTiming.duration > 0.05 &&
       lastKeyTiming.duration <= 1 ? lastKeyTiming.duration : 0.25);
   const curve = sync && sync.curve ? sync.curve : lastKeyTiming.curve;
   fitKeyboard(keyWin, { duration: dur, curve, transition: true,
     from: oldKeys, keyH: (sync && sync.keyH) || keyFrameH }, true);
-  log("FlankPane: keyboard", on ? "normal bottom, pane unchanged" : "hidden, pane unchanged",
+  const delta = geo.lift - oldLift;
+  if (ui && Math.abs(delta) > 0.5) {
+    [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean).forEach(v =>
+      layerAnim(v, "fp.kblift", "transform.translation.y", delta, 0, dur, curve));
+    const gen = keyboardVisualGeneration;
+    after(dur + 0.05, () => { if (gen === keyboardVisualGeneration && ui)
+      [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean)
+        .forEach(v => clearLayerAnims(v, ["fp.kblift"])); });
+  }
+  log("FlankPane: keyboard", on ? "normal bottom, chat flush kbTop" : "hidden, pane back to saved position",
       "canvas", geo.canvasW + "x" + geo.canvasH,
       "pane", frame.map(n => Math.round(n)).join(","),
-      "shift", Math.round(geo.shift),
+      "shift", Math.round(geo.shift), "lift", Math.round(geo.lift),
+      "appLift", Math.round(geo.appLift || 0),
+      "inputBottom", Math.round(geo.inputBottom || 0),
       "kbTop", Math.round(geo.kbTop),
       "sync", dur.toFixed(2) + "s curve", curve);
   return true;
@@ -2097,4 +2114,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard normal full-width bottom, pane unchanged, layout-switch frozen" + ")");
+    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard normal full-width bottom, chat flush kbTop, layout-switch frozen" + ")");
