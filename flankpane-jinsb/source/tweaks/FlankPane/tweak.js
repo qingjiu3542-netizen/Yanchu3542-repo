@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.5";
+const VERSION = "0.5.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -45,6 +45,10 @@ let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
+let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
+                                      // settle timers cannot restart/snap a
+                                      // newer transition (same-sig guard failed)
+let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -265,8 +269,21 @@ function fitKeyboard(win, sync) {
   // a sync (will-change) fit always re-applies -- the second keyboard-up has
   // the same signature, and the keyboard window/layer may be a fresh one
   // that never got our animations (proxy identity is untrusted in pump).
-  const from = keysValues || [1, 0, 0];       // identity before first fit
-  keysFit = sig; keysValues = values;
+  // Native BeginFromCurrentState + travel compensation: the system slides
+  // the keyboard window a full keyH in screen points, but the app lifts its
+  // input only keyH*k (fitted scale). First up looked synced because the
+  // layer animated identity->fit; second up was from==to, so the keyboard
+  // travelled keyH while the input travelled keyH*k -- not together.
+  // Animate ty by keyH*(1-k) against the slide so the visual keyboard
+  // travels exactly keyH*k, same as the input, every time.
+  let from = keysValues || [1, 0, 0];         // identity before first fit
+  let to = values;
+  if (sync && sync.keyH > 0) {
+    const comp = sync.keyH * (1 - k);
+    if (sync.up) from = [k, tx, ty - comp];
+    else to = [k, tx, ty - comp];
+  }
+  keysFit = sig; keysValues = to;
   // Sync (v0.5.4): on a keyboard will-change event we fit BEFORE orig runs,
   // animating only the keyboard layer from its current fit to the target
   // with the keyboard's own duration/curve -- native setKeyboardVisible:
@@ -280,8 +297,8 @@ function fitKeyboard(win, sync) {
   KEY_PATHS.forEach((path, i) => {
     safe("keyboard fit", () => {
       const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-      a.call("setFromValue:", sync ? from[i] : values[i]);
-      a.call("setToValue:", values[i]);
+      a.call("setFromValue:", sync ? from[i] : to[i]);
+      a.call("setToValue:", to[i]);
       a.call("setDuration:", dur);
       a.call("setRemovedOnCompletion:", false);
       if (sync) {
@@ -299,10 +316,11 @@ function fitKeyboard(win, sync) {
       "tx", Math.round(tx), "ty", Math.round(ty),
       "pane", frame.map(n => Math.round(n)).join(","),
       sync ? "sync " + dur.toFixed(2) + "s curve " + (sync.curve ?? 7) : "steady");
-  if (sync) {                          // settle into the never-ending constant
-    const settled = sig;
-    after(dur + 0.05, () => {
-      if (keysFit !== settled || !hosted || minimizedBid) return;
+  if (sync) {                          // settle into the never-ending constant,
+    const visual = keyboardVisualGeneration;   // generation-guarded like native:
+    after(dur + 0.05, () => {          // a stale timer from the previous
+      if (visual !== keyboardVisualGeneration) return;  // up/down must not
+      if (!hosted || minimizedBid) return;              // snap this transition
       keysFit = ""; fitKeyboard();
     });
   }
@@ -344,6 +362,8 @@ function endKeyboard() {
 // deduped the next genuine up, so the second tap showed no keyboard.
 function resetKeyboardState() {
   lastKeyUp = null; lastKeyH = 0; lastAvoid = -1;
+  keyboardShowPending = false; keyboardHidePending = false;
+  keyboardVisualGeneration++;          // invalidate any pending settle timer
   keyFrameH = 0; keyEstimated = false; keyTop = null;
 }
 function host(bid, scene) {
@@ -1032,15 +1052,29 @@ function keyboardAt(source, up, rawFrame, timing) {
   const [, sh] = screenSize();
   const real = up && f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
   const keyH = up ? (real || Math.round(sh * 0.38)) : 0;
-  if (hosted && !minimizedBid && lastKeyUp === !!up &&
-      (!up || Math.abs(keyH - lastKeyH) < 20)) return;
+  // Native: duration/curve come from the will notification's userInfo.
+  // Record timing BEFORE dedupe -- arbiter (did-like, no timing) arriving
+  // first used to swallow the switcher will-change carrying the real
+  // 0.38s/curve, so the second up ran on stale timing.
   if (timing && isFinite(Number(timing.duration)) && Number(timing.duration) > 0)
     lastKeyTiming = { duration: Number(timing.duration), curve: Number(timing.curve) || 7 };
+  // Native pending flags: will selects geometry, did only acknowledges;
+  // duplicate will/did for the same visible state cannot restart it.
+  if (source === "switcher") {
+    if (up) { keyboardHidePending = false; keyboardShowPending = true; }
+    else { keyboardHidePending = true; keyboardShowPending = false; }
+  }
+  if (hosted && !minimizedBid && lastKeyUp === !!up &&
+      (!up || Math.abs(keyH - lastKeyH) < 20)) return;
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
       "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
       "sync", lastKeyTiming.duration.toFixed(2) + "s");
   if (!hosted || minimizedBid) { lastKeyUp = null; lastKeyH = 0; return; }
+  const prevKeyH = lastKeyH;
   lastKeyUp = !!up; lastKeyH = keyH;
+  keyboardVisualGeneration++;          // native: ++visual per real transition
+  const sync = { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
+                 up: !!up, keyH: up ? keyH : (prevKeyH || keyFrameH) };
   if (up) {
     keyFrameH = keyH;
     keyEstimated = !real;
@@ -1050,11 +1084,11 @@ function keyboardAt(source, up, rawFrame, timing) {
     // own avoidance, so input and keyboard move together. Scene frame is
     // constant; layout() only logs the avoid line, geometry is unchanged.
     if (!hosted.keyboard) lockKeyboard();
-    fitKeyboard(null, lastKeyTiming);
+    fitKeyboard(null, sync);
     logAvoid();           // no layout(): identity-reset sequence made input lag
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    fitKeyboard(null, lastKeyTiming);   // stay fitted while it slides away
+    fitKeyboard(null, sync);   // stay fitted while it slides away
     logAvoid();
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
@@ -1092,7 +1126,8 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
          if (hosted && !minimizedBid)
            fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
              ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
-             lastKeyTiming);
+             { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
+               up: keyTop !== null, keyH: keyFrameH });
        } catch (e) { log("FlankPane keyboard present:", String(e)); }
        orig();
      });
