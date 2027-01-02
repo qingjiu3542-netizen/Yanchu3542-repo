@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.28";
+const VERSION = "1.6.30";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -221,6 +221,24 @@ function frontmostOrientation() {
     if (orientationNotification >= 3)
       return { direction: orientationNotification,
         reason: "workspace.notification", frontBid };
+  }
+  // PullOver reference (Perez: look at Pull's landscape): Pull does
+  // NOT rotate anything -- its window/slider stay portrait and
+  // landscape only optionally hides the handle (hideInLandscape).
+  // What is proven there is detection: SBWallpaperController is told
+  // about every rotation and UIApplication.activeInterfaceOrientation
+  // is read at build. Borrow only that detection (foreground app
+  // only; desktop still reads the live scene, native rule), keep our
+  // per-view quarter-turn so the rail/pane sit upright on the
+  // landscape right edge like Perez's native photo.
+  if (foregroundApp) {
+    const activeDir = has(app(), "activeInterfaceOrientation")
+      ? validOrientation(quiet(() => app().activeInterfaceOrientation())) : 0;
+    if (activeDir) return { direction: activeDir,
+      reason: "application.active", frontBid };
+    if (orientationNotification)
+      return { direction: orientationNotification,
+        reason: "wallpaper.notification", frontBid };
   }
   const ws = ui ? ui.scene : windowScene();
   const sceneDir = ws && has(ws, "interfaceOrientation")
@@ -2600,6 +2618,20 @@ hook("SBMainWorkspace",
          if (d) orientationNotification = d;
          scheduleOrientation("workspace");
        } catch (e) { log("FlankPane orientation note:", String(e)); }
+     });
+
+// PullOver-proved rotation notice: SBWallpaperController is told about
+// every rotation. Original first, record + debounced readback like the
+// workspace note above; detection only, no geometry in the hook.
+hook("SBWallpaperController",
+     "activeInterfaceOrientationDidChangeToOrientation:willAnimateWithDuration:fromOrientation:",
+     (self, orig, to, duration, from) => {
+       orig(to, duration, from);
+       try {
+         const d = validOrientation(to);
+         if (d) orientationNotification = d;
+         scheduleOrientation("wallpaper");
+       } catch (e) { log("FlankPane wallpaper orientation:", String(e)); }
      });
 
 // ---- notification banner pull-down (native NotificationPullFloat) ----
