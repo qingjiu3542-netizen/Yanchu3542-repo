@@ -1,4 +1,4 @@
-# FlankPane for jinsb（插件源版 v0.3.0）
+# FlankPane for jinsb（插件源版 v0.3.2）
 
 FlankPane 浮窗从 iOS 16 RootHide（432）移植到 iOS 27 jinsb：**插件源形式**，未修改的 jinsb 就能装，不用 fork、不用重新编译 jinsb。行为和默认值按原生版 `FPPreferencesDefaults.h` / `FPSidebarPolicy.h`。
 
@@ -8,12 +8,12 @@ FlankPane 浮窗从 iOS 16 RootHide（432）移植到 iOS 27 jinsb：**插件源
 - 9:16 竖窗（比例可调）；场景 frame 改成窗比例让应用重排版，不拉伸
 - 拖标题栏移动、拖右下角缩放、✕ 关闭、— 最小化（侧栏里带 ● 的就是最小化的，点它恢复）
 - 窗口位置/大小按应用记忆；关窗恢复场景全屏 frame
-- 键盘：原生场景视图控制器 + 前台 handle 列表（MilkyWay 的做法）
+- 键盘：SBKeyboardFocusTarget 焦点锁（PullOver Pro 在旧版 jinsb 上验证过的路子），键盘全宽贴底，浮窗自动上移避让
 - 长按桌面图标「用浮窗打开」、设置里填 Bundle ID 开窗，两种模式都能用
 
-## 前提：常驻模式
+## 兼容旧版 jinsb
 
-触发条、侧栏、拖动缩放、最小化、键盘都需要脚本常驻在 SpringBoard：jinsb Log 页签齿轮里「Stay without jinsb」保持开启（默认开），注入后日志应显示 `resident:`。如果显示 `NOT resident`，插件自动降级为长按/设置开窗关窗，不会一滑就注销，但上面那些功能不可用。
+v0.3.2 起不依赖常驻模式：手势、presenter 场景托管和键盘锁都走 PullOver Pro 在 jinsb 2.1.1（pump 模式）上验证过的路子，新版常驻模式下同样全功能。注入后日志会写明 pump/resident 模式。
 
 ## 还没有的
 

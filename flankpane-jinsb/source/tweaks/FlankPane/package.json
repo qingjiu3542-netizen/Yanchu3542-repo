@@ -1,10 +1,10 @@
 {
  "author": "Yanchu",
- "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），9:16 竖窗，拖动缩放、最小化、窗口记忆。也可以长按桌面图标选「用浮窗打开」。需要 jinsb 的「Stay without jinsb」保持开启。",
+ "description": "FlankPane 浮窗（iOS 27 / jinsb 版）：右侧触发条滑出侧栏（最近/固定应用），9:16 竖窗，拖动缩放、最小化、窗口记忆，键盘可用。也可以长按桌面图标选「用浮窗打开」。旧版 jinsb（无常驻模式）也能完整使用。",
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "0.3.1",
+ "version": "0.3.2",
  "prefs": [
   {
    "key": "bundleId",
@@ -128,7 +128,7 @@
   },
   {
    "kind": "note",
-   "title": "触发条、侧栏、拖动缩放、最小化和键盘需要常驻模式：jinsb Log 页签齿轮里「Stay without jinsb」保持开启（默认开），注入后日志应显示 resident。通知横幅下拉暂未接管，走系统原生。"
+   "title": "通知横幅下拉暂未接管，走系统原生。"
   }
  ]
 }
