@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.7";
+const VERSION = "0.5.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -156,17 +156,23 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // per state change while the app scrolls/lifts only its input.
 //
 // JS combines both: fixed canvas (430x764 at 9:16), view scale
-// k = paneW/canvasW, keyboard layer fitted at the SAME k (not paneW/screenW)
-// and bottom-flush with the pane. The scene frame is bottom-aligned with
-// the screen (sceneY = sh-canvasH, sceneX clamped >= 0), so the keyboard frame
-// the app receives overlaps the canvas by the full keyH:
+// k = paneW/canvasW. Perez: keyboard is 430 too -- displayed keyboard width
+// must equal paneW, so the keyboard layer is fitted at kf = paneW/screenW
+// (its logical width is the screen width), bottom-flush with the pane.
+// The scene frame is bottom-aligned with the screen (sceneY = sh-canvasH,
+// sceneX clamped >= 0), so the keyboard frame the app receives overlaps
+// the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
-// The app therefore lifts its input keyH canvas points = keyH*k on screen,
-// exactly the fitted keyboard height (keyH*k). Input sits flush above the
-// keyboard, nav bar and chat content stay put, shift = 0, and the scene
-// frame never changes for the keyboard (no relayout, no flash). Repeated
-// up/down events are dropped by the state check in keyboardAt, mirroring
-// native duplicate will/did handling.
+// The app lifts its input keyH canvas points = keyH*k on screen, but the
+// displayed keyboard is keyH*kf tall; since canvasW 430 > screenW, kf > k
+// and the input would sit keyH*(kf-k) too low (device: 346*(.699-.653)
+// ~= 16pt). A minimal shift of exactly that difference (one setCenter in
+// keyboardAt, no layout sequence) balances the books:
+//   app lift keyH*k + shift keyH*(kf-k) = keyboard height keyH*kf
+// Input sits flush above the full-pane-width keyboard; scene frame never
+// changes for the keyboard (no relayout, no flash). Repeated up/down
+// events are dropped by the state check in keyboardAt, mirroring native
+// duplicate will/did handling.
 function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
   const canvasW = ratio >= 1 ? 430 : Math.round(430 / ratio);
@@ -182,9 +188,11 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
+  const kf = frame ? frame[2] / c.sw : 1;   // keyboard 430: display width = paneW
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  return { ...c, keyH: keyFrameH, k, shift: 0, overlap,
+  const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
+  return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.canvasW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -258,7 +266,7 @@ function fitKeyboard(win, sync) {
   const [sw, sh] = screenSize();
   let wf = quiet(() => win.frame());
   if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
-  const k = keyboardGeometry().k;   // same scale as the hosted canvas (PullOver)
+  const k = keyboardGeometry().kf;  // keyboard 430: kf=paneW/screenW, width=paneW
   const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
   const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
@@ -591,15 +599,16 @@ function layout() {
     const cw = w, ch = h, geo = keyboardGeometry(), k = geo.k;
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, geo.canvasW, geo.canvasH]);
-    // Fixed canvas, shift 0: the app lifts only its input (keyboardGeometry).
+    // Fixed canvas + minimal shift: app lifts input, shift balances (above).
     if (geo.keyH !== lastAvoid) { lastAvoid = geo.keyH;
-      if (geo.keyH) log("FlankPane: keyboard avoid shift 0",
+      if (geo.keyH) log("FlankPane: keyboard avoid shift", Math.round(geo.shift),
           "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
-          "scale", geo.k.toFixed(3),
+          "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
+          "kbW", Math.round(geo.sw * geo.kf),
           "canvas", geo.canvasW + "x" + geo.canvasH,
           "scene frame", geo.sceneFrame.join(","),
           keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2]);
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
   raiseAreas();
@@ -999,13 +1008,20 @@ function parseFrame(v) {
   }
   return null;
 }
+function applyKeyboardShift() {
+  if (!hosted || !hosted.view || !frame) return;
+  const geo = keyboardGeometry();
+  quiet(() => hosted.view.setCenter_([frame[2] / 2, frame[3] / 2 - geo.shift]));
+}
 function logAvoid() {
   const geo = keyboardGeometry();
   if (geo.keyH === lastAvoid) return;
   lastAvoid = geo.keyH;
-  if (geo.keyH) log("FlankPane: keyboard avoid shift 0",
+  if (geo.keyH) log("FlankPane: keyboard avoid shift", Math.round(geo.shift),
       "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
-      "scale", geo.k.toFixed(3), "canvas", geo.canvasW + "x" + geo.canvasH,
+      "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
+      "kbW", Math.round(geo.sw * geo.kf),
+      "canvas", geo.canvasW + "x" + geo.canvasH,
       "scene frame", geo.sceneFrame.join(","),
       keyEstimated ? "(estimated height)" : "");
 }
@@ -1047,10 +1063,12 @@ function keyboardAt(source, up, rawFrame, timing) {
     // constant; layout() only logs the avoid line, geometry is unchanged.
     if (!hosted.keyboard) lockKeyboard();
     fitKeyboard(null, sync);
+    applyKeyboardShift(); // one setCenter: minimal shift, no layout sequence
     logAvoid();           // no layout(): identity-reset sequence made input lag
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
     fitKeyboard(null, sync);   // stay fitted while it slides away
+    applyKeyboardShift();      // shift back to 0
     logAvoid();
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
