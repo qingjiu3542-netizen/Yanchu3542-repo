@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.6";
+const VERSION = "0.7.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -1137,13 +1137,16 @@ function hideNotifCapture(reason) {
   if (!enabled || (pref("trigger") === false && !openBid)) ui.window.setHidden_(true);
   if (was) log("FlankPane: notification capture strip removed (" + reason + "), level 100");
 }
-function showNotifCapture(view) {
+function showNotifCapture(view, reassert) {
   if (!ui || !ui.notifCapture) return false;
   const [sw] = screenSize();
   const bf = bannerFrameInWindow(view);
-  // Whole banner (v0.7.5): lower-half-only strip was easy to miss, needing
-  // several pulls on device. Fallback rect if geometry unreadable.
-  const strip = bf ? bf : [12, 54, sw - 24, 84];
+  // Whole banner enlarged (v0.7.7): first pull missed -- at appear the
+  // banner is still animating in, so geometry/level may not be settled
+  // when the finger lands. Pad the strip vertically and re-assert it
+  // shortly after appear. Fallback rect if geometry unreadable.
+  const base = bf ? bf : [12, 54, sw - 24, 84];
+  const strip = [base[0], Math.max(0, base[1] - 12), base[2], base[3] + 36];
   ui.notifCapture.setFrame_(strip);
   ui.notifCapture.setHidden_(false); notifCaptureShown = true;
   ui.window.setHidden_(false);
@@ -1153,7 +1156,8 @@ function showNotifCapture(view) {
   // No timeout (v0.7.5): strip stays until the banner disappears (disappear
   // hook removes it) or the pull commits.
   log("FlankPane: notification capture strip", strip.join(","),
-      bf ? "(banner " + bf.join(",") + ")" : "(fallback rect)", "level 2500");
+      bf ? "(banner " + bf.join(",") + ")" : "(fallback rect)", "level 2500",
+      reassert ? "(reassert)" : "");
   return true;
 }
 function onNotifTap() {
@@ -1174,19 +1178,16 @@ function onBannerAppear(destination, presentable) {
                    " via " + found.via + ")"
                  : "(no banner view; " + found.via + "; capture fallback)");
   showNotifCapture(found.view);
-  if (found.view) return;
-  // Geometry may settle shortly after appear: refine the strip once.
-  after(0.35, () => {
+  // v0.7.7: first pull missed on device -- re-assert strip geometry and
+  // window level at 0.1s/0.3s once the banner-in animation settles,
+  // whether or not the view was found at appear.
+  [0.1, 0.3].forEach(delay => after(delay, () => {
     try {
       if (!notifBanner || notifBanner.presentable !== presentable) return;
       const retry = bannerViewOf(destination, presentable);
-      if (retry.view) {
-        log("FlankPane: notification banner retry", bid,
-            "(view " + classNameOf(retry.view) + " via " + retry.via + ")");
-        showNotifCapture(retry.view);
-      }
+      showNotifCapture(retry.view || found.view, true);
     } catch (e) { log("FlankPane banner retry:", String(e)); }
-  });
+  }));
 }
 
 // Native carries the message itself, not just the app: it builds a
