@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.3";
+const VERSION = "0.6.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -206,7 +206,7 @@ function setForeground(scene, value, quietLog) {
     const curFrame = has(current, "frame") ? quiet(() => current.frame()) : null;
     const curOccluded = has(current, "isOccluded") ? !!quiet(() => current.isOccluded()) : null;
     const frameOk = !curFrame || target.every((n, i) => Math.round(curFrame[i]) === n);
-    if (curFg === !!value && frameOk && (!value || !curOccluded)) return;
+    if (curFg === !!value && frameOk && !curOccluded) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "frame",
           curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
@@ -217,6 +217,13 @@ function setForeground(scene, value, quietLog) {
       if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(false);
       if (has(settings, "setOccluded:")) settings.setOccluded_(false);
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
+    } else {
+      // Handing the scene back to the system: a normal background app is
+      // fg=false, backgrounded=true, occluded=false, full-screen frame.
+      // Leaving occluded=true from minimize (v0.6.2) with a full frame is
+      // an inconsistent state -- respring suspect when opening another app.
+      if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(true);
+      if (has(settings, "setOccluded:")) settings.setOccluded_(false);
     }
     if (has(settings, "setFrame:")) settings.setFrame_(target);
     updatingSettings = true;
@@ -417,6 +424,7 @@ function unhost() {
     log("FlankPane: presenter deactivated", h.bid);
     safe("presenter invalidate", () => h.presenter.invalidate());
     log("FlankPane: presenter invalidated", h.bid);
+    log("FlankPane: unhost step scene settings restore", h.bid);
     if (h.forward && h.bid !== frontApp && quiet(() => h.scene.isValid()))
       setForeground(h.scene, false);
     else if (quiet(() => h.scene.isValid())) {
@@ -775,6 +783,9 @@ function openPane(bid) {
   if (openBid === bid && hosted && !minimizedBid) { closePane(); return; }
   if (bid === frontApp) { log("FlankPane:", bid, "is already open full screen, not hosting it"); return; }
   if (!build()) return;
+  const switching = !!hosted;
+  if (switching) log("FlankPane: switching from", openBid,
+                     minimizedBid ? "(minimized) to" : "to", bid, "-- tearing down first");
   closePane();                                   // one pane at a time
   openBid = bid;
   frame = storedFrame(bid) || defaultFrame();
@@ -793,7 +804,12 @@ function openPane(bid) {
   pendingBid = bid;
   log("FlankPane: opening", bid);
   const id = ++openId;
-  inTurn(() => waitForScene(bid, id, 0));
+  // After tearing down a (minimized) presenter, give SpringBoard a tick to
+  // settle before creating the next presenter in the same turn -- same-turn
+  // deactivate/invalidate + create/activate resprang on device (v0.6.4).
+  if (switching) after(0.08, () => { log("FlankPane: switch settle done, hosting", bid);
+                                     inTurn(() => waitForScene(bid, id, 0)); });
+  else inTurn(() => waitForScene(bid, id, 0));
 }
 function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
@@ -824,8 +840,10 @@ function restorePane() {
 function closePane() {
   openId++; pendingBid = null;
   saveFrame();
-  inTurn(unhost);
+  // Clear open/minimized BEFORE teardown: hooks firing during unhost must
+  // not see a stale minimizedBid fighting the next hosted app (v0.6.4).
   openBid = null; minimizedBid = null; resetKeyboardState();
+  inTurn(unhost);
   if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }
   log("FlankPane: closed");
 }
@@ -970,7 +988,7 @@ function interceptSettings(self, settings) {
   const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
   const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
   const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
-  const wantFg = !minimizedBid;
+  const wantFg = !(minimizedBid && hosted && minimizedBid === hosted.bid);
   if (curFg === wantFg && frameOk && !!curOccluded === !wantFg) return null; // ours
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
