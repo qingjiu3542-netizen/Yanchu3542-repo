@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.3) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.2";
+const VERSION = "0.8.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -454,55 +454,52 @@ function waitForScene(bid, id, attempt) {
   after(0.3, () => inTurn(() => waitForScene(bid, id, attempt + 1)));
 }
 
-// ---- motion (0.7.9 layer mechanism + PullOver timing, layer-only) ----
-// v0.8.0 CASpring/CAKeyframe and v0.8.1 beginAnimations both rebooted on
-// device, so the mechanism stays exactly the 0.7.9 one that did not:
-// CABasicAnimation on the pane/sidebar layer only, never wrapping layout().
-// Only the timing follows PullOver Pro: 0.3s, ease-out (its curve 2),
-// alpha/transform only, backdrop fades with the sidebar like PullOver's.
-function layerAnim(view, key, path, from, to, dur) {
-  safe("layer anim", () => {
-    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-    a.call("setFromValue:", from); a.call("setToValue:", to);
-    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
-    a.call("setFillMode:", "forwards");
-    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"));
-    if (tf) a.call("setTimingFunction:", tf);
-    view.layer().call("addAnimation:forKey:", a, key);
+// ---- motion (native visual params, PullOver-safe implementation) ----
+// Visuals are Perez's native FPAnimationPolicy: appearance .50s from
+// scale .85 / alpha .84 / offset -34; minimize .30s shrink + fade;
+// sidebar in .42s / out .32s, tucked +80. Implementation follows how
+// PullOver Pro animates safely from a script: the old UIView
+// beginAnimations API (block-based animation can't be used), curve 2
+// (ease out), beginsFromCurrentState, animating model alpha/transform
+// only -- never layout(), no CASpring/CAKeyframe (v0.8.0 rebooted).
+function animate(seconds, curve, change) {
+  const view = cls("UIView");
+  safe("animate", () => {
+    view.call("beginAnimations:context:", null, null);
+    try {
+      view.call("setAnimationDuration:", seconds);
+      view.call("setAnimationCurve:", curve);
+      view.call("setAnimationBeginsFromCurrentState:", true);
+      change();
+    } finally { view.call("commitAnimations"); }
   });
-}
-function clearLayerAnims(view, keys) {
-  keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
 }
 function animatePaneIn() {
   if (!ui) return;
   paneClosing = false;
-  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
-  ui.pane.setAlpha_(1);                  // undo minimize end-state before showing
-  const token = ++paneAnimToken;
-  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.3);
-  layerAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.3);
-  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", -34, 0, 0.3);
-  after(0.35, () => { if (token === paneAnimToken && ui)
-    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.opacity", "fp.appear.ty"]); });
+  ++paneAnimToken;
+  ui.pane.setTransform_([0.85, 0, 0, 0.85, 0, -34]);
+  ui.pane.setAlpha_(0.84);
+  animate(0.5, 2, () => {
+    ui.pane.setTransform_([1, 0, 0, 1, 0, 0]);
+    ui.pane.setAlpha_(1);
+  });
 }
 function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true;
-  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3);
-  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.3);
+  animate(0.3, 2, () => {
+    ui.pane.setTransform_([0.01, 0, 0, 0.01, 0, 0]);
+    ui.pane.setAlpha_(0);
+  });
   after(0.32, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
-    // Native cancelPresentationAnimation hides the panel BEFORE resetting
-    // alpha/transform (inside a no-actions transaction). Clearing the layer
-    // animations first snapped the model back to alpha 1 / identity scale
-    // for one frame -- the minimize flash. Hide + pin alpha 0 first, only
-    // then clear animations and unhost; transform is never restored while
-    // visible.
+    // Hide before unhosting so teardown never flashes content; model
+    // transform/alpha already sit at the end state, nothing snaps back
+    // while visible (native cancelPresentationAnimation order).
     ui.pane.setHidden_(true); setChromeVisible(false);
     ui.pane.setAlpha_(0);
-    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
     done();
   });
 }
@@ -707,15 +704,15 @@ function hideSidebar() {
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
   if (!quiet(() => ui.sidebar.isHidden())) {
-    // PullOver timing: .3s ease-out to tucked (+80), backdrop fades, then hide
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.3);
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.3);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.3);
+    // native timing .32s out to tucked (+80), backdrop fades, then hide
+    animate(0.32, 2, () => {
+      ui.sidebar.setTransform_([1, 0, 0, 1, 80, 0]);
+      ui.sidebar.setAlpha_(0);
+      ui.backdrop.setAlpha_(0);
+    });
     const token = sidebarToken;
     after(0.34, () => { if (token === sidebarToken && ui && !sidebarShown) {
-      ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
-      clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-      clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]); } });
+      ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true); } });
   } else ui.backdrop.setHidden_(true);
 }
 function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); }
@@ -769,15 +766,15 @@ function showSidebar() {
   ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
-  clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-  clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
-  layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.3);
-  layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.3);
-  layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.3);
-  const token = ++sidebarToken;
-  after(0.35, () => { if (token === sidebarToken && ui && sidebarShown) {
-    clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-    clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]); } });
+  ++sidebarToken;
+  ui.sidebar.setTransform_([1, 0, 0, 1, 80, 0]);
+  ui.sidebar.setAlpha_(0);
+  ui.backdrop.setAlpha_(0);
+  animate(0.42, 2, () => {
+    ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
+    ui.sidebar.setAlpha_(1);
+    ui.backdrop.setAlpha_(1);
+  });
   sidebarShown = true;
   log("FlankPane: sidebar shown", bids.join(","));
 }
