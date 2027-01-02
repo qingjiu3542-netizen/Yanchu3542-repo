@@ -4,7 +4,7 @@
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "0.3.0",
+ "version": "0.3.1",
  "prefs": [
   {
    "key": "bundleId",
@@ -95,7 +95,7 @@
   },
   {
    "key": "apps",
-   "title": "侧栏固定应用 Bundle ID（逗号分隔，留空用最近使用）",
+   "title": "侧栏固定应用（可选，不填自动用最近和正在运行的）",
    "kind": "text",
    "default": ""
   },

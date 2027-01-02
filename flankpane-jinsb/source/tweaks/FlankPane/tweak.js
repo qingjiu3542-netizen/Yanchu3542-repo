@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults in FPPreferencesDefaults.h / FPSidebarPolicy.h:
 //   * right-edge trigger strip (TriggerLength 76 x TriggerThickness 12) swipes out a sidebar
@@ -430,7 +430,19 @@ function sidebarApps() {
   const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 6));
   const pinned = String(pref("apps") || "").split(",").map(x => x.trim()).filter(Boolean);
   const recents = String(pref("recents") || "").split(",").map(x => x.trim()).filter(Boolean);
-  const list = (pinned.length ? pinned : recents).slice(0, count);
+  const running = [];
+  safe("running apps", () => {
+    const ctrl = cls("SBApplicationController").sharedInstance();
+    for (const sel of ["allRunningApplications", "runningApplications"]) {
+      if (!has(ctrl, sel)) continue;
+      for (const app of toArray(ctrl[sel]())) {
+        const bid = has(app, "bundleIdentifier") && quiet(() => app.bundleIdentifier());
+        if (bid && String(bid).indexOf("com.apple.springboard") < 0) running.push(String(bid));
+      }
+      if (running.length) break;
+    }
+  });
+  const list = [...new Set([...pinned, ...recents, ...running])].slice(0, count);
   if (minimizedBid && !list.includes(minimizedBid)) list.unshift(minimizedBid);
   return list.slice(0, 8);
 }
@@ -442,7 +454,7 @@ function showSidebar() {
   if (!RESIDENT) return;
   if (sidebarWin && !sidebarWin.isHidden()) return;
   const bids = sidebarApps();
-  if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first, or pin apps in settings"); return; }
+  if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
   const scene = windowScene(); if (!scene) return;
   const [sw, sh] = screenSize(), rowH = 56, w = 168, h = bids.length * rowH + 12;
   const opacity = Math.min(1, Math.max(0.1, Number(pref("sidebarOpacity")) || 0.4));
@@ -704,7 +716,7 @@ onSwitch(on => {
 });
 after(1, () => { if (enabled) safe("show trigger", showTrigger); });
 
-log("FlankPane 0.3.0 loaded on", device.model, "iOS", device.system,
+log("FlankPane 0.3.1 loaded on", device.model, "iOS", device.system,
     RESIDENT ? "(resident: trigger strip, sidebar, drag/resize/minimize, keyboard attach on)"
              : "(NOT resident: degraded to long-press/settings open-close only; " +
                "turn on Stay without jinsb in the Log tab gear and re-inject)");
