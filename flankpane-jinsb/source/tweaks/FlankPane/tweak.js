@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.6.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.6.2) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.1";
+const VERSION = "0.6.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -176,7 +176,7 @@ function canvasGeometry() {
   // scene origin is a respring suspect). Bottom alignment is what makes
   // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
   // sceneX only shifts the canvas sideways, never the vertical overlap.
-  // v0.6.1: scene frame width == canvas width (414), origin x = 0, exactly
+  // v0.6.2: scene frame width == canvas width (414), origin x = 0, exactly
   // as before the v0.5.9 width clamp. Clamping frame width to the screen
   // (402) while bounds stayed 414 shifted content left with a black bar on
   // the right (Perez photo). Frame [0,138,414,736] on device was fine.
@@ -213,6 +213,7 @@ function setForeground(scene, value, quietLog) {
     const settings = current.mutableCopy();
     settings.setForeground_(!!value);
     if (value) {
+      if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(false);
       if (has(settings, "setOccluded:")) settings.setOccluded_(false);
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     }
@@ -220,6 +221,23 @@ function setForeground(scene, value, quietLog) {
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
+  });
+}
+// Minimize like the system (native FPSceneSetMinimizedAsync: foreground =
+// !minimized, backgrounded = minimized, canvas frame kept): the app truly
+// backgrounds, so audio/video stops instead of playing behind a hidden pane.
+// Presenter stays alive for sidebar restore; restore re-foregrounds.
+function backgroundScene(scene) {
+  safe("backgroundScene", () => {
+    const settings = scene.settings().mutableCopy();
+    settings.setForeground_(false);
+    if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(true);
+    if (has(settings, "setOccluded:")) settings.setOccluded_(true);
+    if (has(settings, "setFrame:")) settings.setFrame_(sceneTargetFrame());
+    updatingSettings = true;
+    try { scene.call("updateSettings:withTransitionContext:", settings, null); }
+    finally { updatingSettings = false; }
+    log("FlankPane: scene backgrounded (fg false, backgrounded true, occluded true)");
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
@@ -779,10 +797,10 @@ function openPane(bid) {
 function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
   resetKeyboardState();
-  if (hosted) setForeground(hosted.scene, true, true);
   saveFrame();
   minimizedBid = openBid;
   endKeyboard();
+  if (hosted) backgroundScene(hosted.scene);
   setChromeVisible(false);
   animatePaneOut(() => { if (ui && minimizedBid) ui.pane.setHidden_(true); });
   hideSidebar();
@@ -944,30 +962,32 @@ function isHostedScene(self) {
   return !!id && String(id).indexOf(hosted.bid) >= 0;
 }
 function interceptSettings(self, settings) {
-  if (!hosted || minimizedBid || !frame || updatingSettings || !settings) return null;
+  if (!hosted || !frame || updatingSettings || !settings) return null;
   if (!isHostedScene(self)) return null;
   const target = sceneTargetFrame();
   const curFg = has(settings, "isForeground") ? !!quiet(() => settings.isForeground()) : null;
   const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
   const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
   const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
-  if (curFg === true && frameOk && !curOccluded) return null;   // already ours
+  const wantFg = !minimizedBid;
+  if (curFg === wantFg && frameOk && !!curOccluded === !wantFg) return null; // ours
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
   // Any failure while mutating the copy: drop it, orig runs with the
   // system's original settings untouched (pump-mode ObjC exceptions and
   // half-mutated settings both end SpringBoard).
   try {
-    if (has(copy, "setForeground:")) copy.setForeground_(true);
-    if (has(copy, "setOccluded:")) copy.setOccluded_(false);
-    if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
+    if (has(copy, "setForeground:")) copy.setForeground_(wantFg);
+    if (has(copy, "setBackgrounded:")) copy.setBackgrounded_(!wantFg);
+    if (has(copy, "setOccluded:")) copy.setOccluded_(!wantFg);
+    if (wantFg && has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
     if (has(copy, "setFrame:")) copy.setFrame_(target);
   } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
         "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
-        "-> fg true frame " + target.join(","));
+        "-> fg " + wantFg + " frame " + target.join(","));
   return copy;
 }
 hook("FBScene", "updateSettings:withTransitionContext:completion:",
