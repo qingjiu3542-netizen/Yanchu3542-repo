@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.4";
+const VERSION = "1.4.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -247,6 +247,8 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
+  const overlap = Math.min(keyFrameH,
+    Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
   // v1.3.9 (Perez photo): keyboard is the NORMAL system keyboard --
   // full width at the screen bottom, never fit/shrunk, not attached to
   // the pane (kf=1, kbBottom=sh, kbTop=sh-keyH). Pane stays 9:16; hosted content does NOT avoid/move at all (shift=0)
@@ -257,25 +259,16 @@ function keyboardGeometry() {
   const kbBottom = c.sh;
   const kbTop = kbBottom - keyFrameH;
   const shift = 0;  // content never moves inside the pane
-  // Perez v1.4.4: NO avoidance inside the pane at all -- the chat box
-  // must not lift. While typing, shift the scene frame origin up so
-  // the canvas bottom sits exactly at kbTop logically
-  // (sceneY = kbTop - canvasH): the keyboard frame then starts at
-  // the canvas bottom edge, overlap is 0, and the app has nothing
-  // to avoid. Canvas size/display bounds unchanged; origin restored
-  // to (0,0) on keyboard down. Written pre-orig (will phase) and
-  // defended by the updateSettings interception while up.
-  const sceneY = keyFrameH ? kbTop - c.canvasH : 0;
-  const overlap = keyFrameH ? 0 : Math.min(keyFrameH,
-    Math.max(0, c.canvasH - ((c.sh - keyFrameH) - sceneY)));
-  const appLift = 0;
-  const inputBottom = paneBottom;
-  // Whole pane only: if its bottom would sit below the keyboard top,
-  // lift it to just above the keyboard (8pt gap); down restores the
-  // saved frame. Pane already above kbTop: no move.
-  const lift = keyFrameH ? Math.max(0, paneBottom - (kbTop - 8)) : 0;
+  // Perez v1.4.3 photo: chat box flush with kbTop, no empty band.
+  // App already lifts input inside canvas by overlap (display
+  // overlap*k), so subtract it (v1.4.0 double-counted -> gap).
+  // lift = (paneBottom - overlap*k) - kbTop; may be negative.
+  // After lift: inputBottom - lift == kbTop exactly.
+  const appLift = overlap * k;
+  const inputBottom = paneBottom - appLift;
+  const lift = keyFrameH ? inputBottom - kbTop : 0;
   return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
-           sceneFrame: [c.sceneX, sceneY, c.sceneW, c.canvasH] };
+           sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
 // Native referenceOriginal/referenceWritten: save the scene's original
@@ -586,6 +579,11 @@ function host(bid, scene) {
     view.call("setCurrentPresentationContext:", context);
   });
   view.call("setAlpha:", 0);
+  safe("hosted clip", () => {
+    view.setClipsToBounds_(true);
+    view.layer().setCornerRadius_(
+      Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32)));
+  });
   ui.pane.addSubview_(view);
   log("FlankPane: host step layout");
   lastLayoutSig = ""; layout(); raiseAreas();
@@ -742,11 +740,14 @@ function build() {
   const radius = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
   ui.pane = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
   ui.pane.setBackgroundColor_(color("systemBackgroundColor"));
-  ui.pane.setClipsToBounds_(true);
+  // Border shadow: pane must NOT clip (clipsToBounds clips its own
+  // shadow); hosted content view clips to the corner radius instead.
+  // Safe layer scalars only -- never shadowColor/CGColor (bridge crash).
+  ui.pane.setClipsToBounds_(false);
   ui.pane.layer().setCornerRadius_(radius);
-  ui.pane.layer().setShadowRadius_(14.2);          // ShadowRadius native default
-  ui.pane.layer().setShadowOpacity_(0.35);
-  ui.pane.layer().setShadowOffset_([0, 6]);
+  ui.pane.layer().setShadowRadius_(18);
+  ui.pane.layer().setShadowOpacity_(0.45);
+  ui.pane.layer().setShadowOffset_([0, 8]);
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
 
@@ -893,7 +894,7 @@ function layout() {
   }
   lastLayoutSig = sig;
   const [x, frameY, w, h] = frame, [sw] = screenSize();
-  const y = frameY - geo0.lift;  // whole pane just above keyboard; frame stays saved
+  const y = frameY - geo0.lift;  // pane lifts so chat box flush kbTop; frame stays saved
   ui.pane.setFrame_([x, y, w, h]);
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
@@ -1797,9 +1798,6 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
   const oldKeys = keysValues ? keysValues.slice() : null;
   const geo = keyboardGeometry();
   if (fitOnly) { fitKeyboard(keyWin, { up: !!on, keyH: (sync && sync.keyH) || keyFrameH }, !!keyWin); return true; }
-  // Zero in-pane avoidance: write the shifted scene origin (up) /
-  // restored origin (down) before the system presents/dismisses.
-  setForeground(hosted.scene, true, true);
   lastLayoutSig = "";
   layout();
   appliedShift = geo.shift; appliedLift = geo.lift;
@@ -1818,13 +1816,13 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
       [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean)
         .forEach(v => clearLayerAnims(v, ["fp.kblift"])); });
   }
-  log("FlankPane: keyboard", on ? "normal bottom, pane just above keyboard, no in-pane avoidance" : "hidden, pane back to saved position",
+  log("FlankPane: keyboard", on ? "normal bottom, chat flush kbTop" : "hidden, pane back to saved position",
       "canvas", geo.canvasW + "x" + geo.canvasH,
       "pane", frame.map(n => Math.round(n)).join(","),
       "shift", Math.round(geo.shift), "lift", Math.round(geo.lift),
       "appLift", Math.round(geo.appLift || 0),
       "inputBottom", Math.round(geo.inputBottom || 0),
-      "kbTop", Math.round(geo.kbTop), "scene frame", geo.sceneFrame.join(","),
+      "kbTop", Math.round(geo.kbTop),
       "sync", dur.toFixed(2) + "s curve", curve);
   return true;
 }
