@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.0";
+const VERSION = "1.4.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -259,10 +259,16 @@ function keyboardGeometry() {
   const kbBottom = c.sh;
   const kbTop = kbBottom - keyFrameH;
   const shift = 0;  // content never moves inside the pane
-  // Perez v1.4.0: normal keyboard at screen bottom; lift the WHOLE pane
-  // only enough that its bottom (input bar) sits at/above kbTop.
-  const lift = keyFrameH ? Math.max(0, paneBottom - kbTop) : 0;
-  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, kbTop, kbBottom,
+  // Perez v1.4.1: normal keyboard at screen bottom; make the INPUT BAR
+  // flush with kbTop, not the pane bottom. The app already lifts its
+  // input inside the canvas by overlap (display overlap*k; WeChat photo
+  // gap was exactly that), so subtract it -- v1.4.0 double-counted and
+  // left a large empty band. Exact lift (may be negative = pane settles
+  // down) puts inputBottom == kbTop with no gap.
+  const appLift = overlap * k;
+  const inputBottom = paneBottom - appLift;
+  const lift = keyFrameH ? inputBottom - kbTop : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -1809,6 +1815,8 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
       "canvas", geo.canvasW + "x" + geo.canvasH,
       "pane", frame.map(n => Math.round(n)).join(","),
       "shift", Math.round(geo.shift), "lift", Math.round(geo.lift),
+      "appLift", Math.round(geo.appLift || 0),
+      "inputBottom", Math.round(geo.inputBottom || 0),
       "kbTop", Math.round(geo.kbTop),
       "sync", dur.toFixed(2) + "s curve", curve);
   return true;
