@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.6";
+const VERSION = "1.5.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1089,9 +1089,23 @@ function layout() {
   if (hosted && lastKeyUp === true && !kbTransitioning) fitKeyboard();
   raiseAreas();
 }
+function pinnedApps() {
+  return String(pref("apps") || "").split(",").map(x => x.trim()).filter(Boolean);
+}
+// No bundle-ID typing needed: long-press a sidebar icon pins/unpins it
+// (stored in the same optional "apps" pref the settings text field edits).
+function togglePin(bid) {
+  if (!bid) return;
+  let pinned = pinnedApps();
+  const was = pinned.includes(bid);
+  pinned = was ? pinned.filter(x => x !== bid) : [bid, ...pinned].slice(0, 8);
+  if (typeof setPref === "function") setPref("apps", pinned.join(","));
+  log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "(long-press icon; no bundle ID needed)");
+  if (sidebarShown) showSidebar();   // refresh order + pin dot in place
+}
 function sidebarApps() {
   const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
-  const pinned = String(pref("apps") || "").split(",").map(s => s.trim()).filter(Boolean);
+  const pinned = pinnedApps();
   const recents = String(pref("recents") || "").split(",").map(s => s.trim()).filter(Boolean);
   const extra = [];
   safe("switcher recents", () => each(
@@ -1187,10 +1201,19 @@ function showSidebar() {
     icon.setContentMode_(2);           // aspect fill, like native
     icon.setUserInteractionEnabled_(false);
     row.addSubview_(icon);
+    if (pinnedApps().includes(bid)) {   // pin dot, bottom-right of icon
+      const dot = cls("UIView").alloc().initWithFrame_([32, 32, 10, 10]);
+      dot.setBackgroundColor_(color("systemBlueColor"));
+      dot.layer().setCornerRadius_(5);
+      dot.setUserInteractionEnabled_(false);
+      row.addSubview_(dot);
+    }
     ui.sidebar.addSubview_(row);
     sidebarRows.push(row);
     sidebarRowFrames.push([railX + 10, railY + 10 + i * 60, 44, 44]);
     gesture("UITapGestureRecognizer", "fp-pick-" + i, row);
+    const hold = gesture("UILongPressGestureRecognizer", "fp-pin-" + i, row);
+    quiet(() => hold.setMinimumPressDuration_(0.45));
   });
   // Frame is only well-defined with an identity transform (UIKit docs);
   // reset any tucked tx left by a previous hide before positioning, so
@@ -1402,6 +1425,10 @@ function gestured(name, g) {
     if (Date.now() < notifSuppressAreaUntil)
       log("FlankPane: area tap suppressed after notification pull");
     else minimizePane();
+  }
+  else if (name.indexOf("fp-pin-") === 0) {
+    if (Number(quiet(() => g.state())) === 1)   // began only, once per hold
+      togglePin(sidebarBids[Number(name.slice(7))]);
   }
   else if (name.indexOf("fp-pick-") === 0) {
     const idx = Number(name.slice(8)), bid = sidebarBids[idx], r = sidebarRowFrames[idx];
