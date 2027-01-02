@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.8";
+const VERSION = "1.3.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -247,21 +247,18 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
-  const kf = k;  // native/PullOver: keyboard layer SAME scale as host view
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  // v1.3.8 (Perez): pane stays 9:16, keyboard is an independent scene
-  // fitted OUTSIDE/below the pane (top at pane bottom, clamped to the
-  // screen bottom). iOS 27 does not dock to the derived canvas, so the
-  // app lifts its input against the full-screen reference; hosted
-  // content (only) shifts up by the exact reference difference
-  // (sh-canvasH)*k, plus any pane-bottom/kbTop overlap when clamped,
-  // landing the input bar exactly on the fitted keyboard top.
+  // v1.3.9 (Perez photo): keyboard is the NORMAL system keyboard --
+  // full width at the screen bottom, never fit/shrunk, not attached to
+  // the pane (kf=1, kbBottom=sh, kbTop=sh-keyH). Pane stays 9:16; hosted content does NOT avoid/move at all (shift=0)
+  // (v1.3.8's fitted-below-pane + double-counted shift pushed it off
+  // the pane top with a large empty band, Perez photo).
   const paneBottom = frame ? frame[1] + frame[3] : c.sh;
-  const kbBottom = keyFrameH ? Math.min(c.sh, paneBottom + keyFrameH * k) : paneBottom;
-  const kbTop = kbBottom - keyFrameH * k;
-  const shift = keyFrameH
-    ? (c.sh - c.canvasH) * k + Math.max(0, paneBottom - kbTop) : 0;
+  const kf = 1;
+  const kbBottom = c.sh;
+  const kbTop = kbBottom - keyFrameH;
+  const shift = 0;  // Perez final: no in-pane avoidance, content never moves
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap, kbTop, kbBottom,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -463,72 +460,23 @@ function keyboardWindow() {
 // The keyboard is an INDEPENDENT scene/window (PullOver: "iOS draws the
 // keyboard in a window of its own over the whole screen"), presented by
 // SBInputUISceneController -- not part of the hosted app scene. Focus lock
-// routes it to the hosted scene; this scales that window's layer into the
-// 9:16 pane (same scale as presentation view, tx/ty because pane moves).
-// Never-ending animations, so the window itself is untouched.
+// routes it to the hosted scene; the window itself is left exactly as
+// the system presents it (normal full-width bottom keyboard).
 const KEY_PATHS = ["transform.scale", "transform.translation.x", "transform.translation.y"];
 function fitKeyboard(win, sync, force) {
+  // Perez: normal system keyboard, full width at screen bottom. Never
+  // scale/translate its layer; only clear any fit animations left by
+  // older versions so it renders exactly as the system presents it.
   if (!hosted || !frame) return;
   win = win || keyboardWindow();
-  if (!win) return;                   // created on first use; didPresentScene refits
-  const [sw, sh] = screenSize();
-  let wf = quiet(() => win.frame());
-  if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
-  const k = keyboardGeometry().kf;  // PullOver: SAME scale as presentation view
-  const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
-  const fitKeyH = (sync && sync.keyH) || keyFrameH || lastKeyH;
-  const kbBottom = fitKeyH
-    ? Math.min(sh, frame[1] + frame[3] + fitKeyH * k) : frame[1] + frame[3];
-  const ty = kbBottom - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
+  if (!win) return;
   const layer = quiet(() => win.layer());
   if (!layer) return;
-  const values = [k, tx, ty];
-  const sig = values.map(n => n.toFixed(2)).join("/");
-  if (!force && sig === keysFit && keysLayer === layer) return; // native same-state; PullOver force-refits on present/+1s
-  // A shape handoff is already animating this layer to this exact fit:
-  // repeat/present/duplicate events must not replace it with a constant
-  // (that was the visible jump mid-handoff).
-  if (kbTransitioning && sig === keysFit && keysLayer === layer &&
-      !(sync && sync.transition)) return;
-  const from = sync && sync.transition
-    ? (sync.from || kbHandoffFrom || keysValues) : null;
-  const dur = sync && sync.duration > 0.05 && sync.duration <= 1
-    ? sync.duration : lastKeyTiming.duration;
-  const animate = !!(from && from.some((n, i) => Math.abs(n - values[i]) > 0.001));
-  keysFit = sig; keysValues = values;
-  const token = ++keysFitToken;
-  KEY_PATHS.forEach((path, i) => {
-    safe("keyboard fit", () => {
-      const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-      a.call("setFromValue:", animate ? from[i] : values[i]);
-      a.call("setToValue:", values[i]);
-      a.call("setDuration:", animate ? dur : 1e9);
-      a.call("setRemovedOnCompletion:", false);
-      if (animate) {
-        a.call("setFillMode:", "forwards");
-        let tf = (sync.curve || lastKeyTiming.curve) === 7 &&
-          quiet(() => cls("CAMediaTimingFunction")
-            .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
-        if (!tf) tf = quiet(() => cls("CAMediaTimingFunction")
-          .call("functionWithName:", "easeOut"));
-        if (tf) a.call("setTimingFunction:", tf);
-      }
-      layer.call("addAnimation:forKey:", a, "flankpane." + path);
-    });
-  });
-  if (animate) after(dur + 0.03, () => {
-    // Settle to the PullOver never-ending constant fit, generation-guarded
-    // so a newer transition/layout switch is never snapped by a stale timer.
-    if (token === keysFitToken && hosted && frame && sig === keysFit)
-      fitKeyboard(win, null, true);
-  });
-  if (keysLayer !== layer && typeof whenGone === "function")
-    whenGone(layer, "removeAllAnimations", 0);
-  keysLayer = layer;
-  log("FlankPane: keyboard fitted scale", k.toFixed(3),
-      "tx", Math.round(tx), "ty", Math.round(ty),
-      "pane", frame.map(n => Math.round(n)).join(","),
-      animate ? "handoff sync " + dur.toFixed(2) + "s" : "constant");
+  if (!force && keysFit === "normal" && keysLayer === layer) return;
+  keysFit = "normal"; keysValues = [1, 0, 0]; keysLayer = layer;
+  KEY_PATHS.forEach(path => safe("keyboard normal",
+    () => layer.call("removeAnimationForKey:", "flankpane." + path)));
+  log("FlankPane: keyboard normal full-width bottom (no fit)");
 }
 function unfitKeyboard() {
   if (hosted) { fitKeyboard(null, null, true); return; } // PullOver: reopened in meantime
@@ -1823,39 +1771,26 @@ function parseFrame(v) {
   }
   return null;
 }
-function applyKeyboardOutside(on, sync, keyWin) {
-  // v1.3.8: no shape handoff at all. Pane/canvas stay 9:16; only the
-  // hosted content shifts (model centre, fp.shift presentation sync on
-  // the hosted layer -- never the pane) and the independent keyboard
-  // window fits below the pane. Layout switches freeze keyFrameH, so
+function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
+  // v1.3.9: no shape handoff at all. Pane/canvas stay 9:16; only the
+  // hosted content never shifts and the independent keyboard
+  // window stays normal full-width at screen bottom. Layout switches freeze keyFrameH, so
   // shift/fit are unchanged and nothing bounces.
   if (!hosted || !frame) return false;
   const oldShift = appliedShift;
   const oldKeys = keysValues ? keysValues.slice() : null;
   const geo = keyboardGeometry();
-  if (Math.abs(geo.shift - oldShift) < 0.5) {
-    fitKeyboard(keyWin, { up: !!on, keyH: (sync && sync.keyH) || keyFrameH }, !!keyWin);
-    return true;   // duplicate/layout-switch: shape+shift frozen, fit only
-  }
-  lastLayoutSig = "";
+  if (fitOnly) { fitKeyboard(keyWin, { up: !!on, keyH: (sync && sync.keyH) || keyFrameH }, !!keyWin); return true; }
+  lastLayoutSig = "";  // shift is 0 outside; still lay out + log kbTop once per real transition
   layout();
   appliedShift = geo.shift;
   const dur = sync && sync.duration > 0.05 && sync.duration <= 1
     ? sync.duration : (lastKeyTiming.duration > 0.05 &&
       lastKeyTiming.duration <= 1 ? lastKeyTiming.duration : 0.25);
   const curve = sync && sync.curve ? sync.curve : lastKeyTiming.curve;
-  if (hosted.view && Math.abs(geo.shift - oldShift) > 0.5) {
-    layerAnim(hosted.view, "fp.shift", "transform.translation.y",
-              geo.shift - oldShift, 0, dur, curve);
-    const token = ++kbShapeToken;
-    after(dur + 0.05, () => {
-      if (token === kbShapeToken && hosted && hosted.view)
-        clearLayerAnims(hosted.view, ["fp.shift"]);
-    });
-  }
   fitKeyboard(keyWin, { duration: dur, curve, transition: true,
     from: oldKeys, keyH: (sync && sync.keyH) || keyFrameH }, true);
-  log("FlankPane: keyboard", on ? "outside pane below" : "hidden, back to 9:16",
+  log("FlankPane: keyboard", on ? "normal bottom, no avoidance" : "hidden, back to 9:16",
       "canvas", geo.canvasW + "x" + geo.canvasH,
       "pane", frame.map(n => Math.round(n)).join(","),
       "shift", Math.round(geo.shift), "kbTop", Math.round(geo.kbTop),
@@ -1906,7 +1841,7 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
           "ignored (keeping", Math.round(keyFrameH) + ", full-screen shape frozen)");
     }
     if (!hosted.keyboard) lockKeyboard();
-    applyKeyboardOutside(true, null, keyWin);
+    applyKeyboardOutside(true, null, keyWin, true);
     fitKeyboard(keyWin, { up: true, keyH: keyFrameH }, !!keyWin);
     return;
   }
@@ -1941,7 +1876,7 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
     // shape + re-fit -- some apps only avoid once their input is up.
     if (up) { keyFrameH = keyH; if (real) keyEstimated = false;
               if (!hosted.keyboard) lockKeyboard();
-              applyKeyboardOutside(true, null, keyWin);
+              applyKeyboardOutside(true, null, keyWin, true);
               fitKeyboard(keyWin, { up: true, keyH }, !!keyWin); }
     return;
   }
@@ -2158,4 +2093,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard independent outside pane below, layout-switch frozen" + ")");
+    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard normal full-width bottom, layout-switch frozen" + ")");
