@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.7) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.9) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.8";
+const VERSION = "0.5.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -181,8 +181,14 @@ function canvasGeometry() {
   // scene origin is a respring suspect). Bottom alignment is what makes
   // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
   // sceneX only shifts the canvas sideways, never the vertical overlap.
-  return { sw, sh, canvasW, canvasH,
-           sceneX: Math.max(0, Math.round((sw - canvasW) / 2)),
+  // v0.5.9: scene frame must stay inside the screen. Canvas is 430 wide but
+  // the device screen is 402; writing a 430-wide scene frame in host's
+  // updateSettings is the respring suspect (log died right at the first
+  // FBScene updateSettings hook call). Clamp frame width to the screen;
+  // canvas/bounds/scale stay 430, bottom alignment (overlap) unchanged.
+  const sceneW = Math.min(canvasW, sw);
+  return { sw, sh, canvasW, canvasH, sceneW,
+           sceneX: Math.max(0, Math.min(Math.round((sw - sceneW) / 2), sw - sceneW)),
            sceneY: Math.max(0, sh - canvasH) };
 }
 function keyboardGeometry() {
@@ -193,7 +199,7 @@ function keyboardGeometry() {
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
   const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
-           sceneFrame: [c.sceneX, c.sceneY, c.canvasW, c.canvasH] };
+           sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
 function setForeground(scene, value, quietLog) {
@@ -340,16 +346,19 @@ function host(bid, scene) {
   if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
   log("FlankPane: host begin", bid);
   const forward = !(has(scene.settings(), "isForeground") && scene.settings().isForeground());
-  if (forward) setForeground(scene, true);
+  if (forward) { log("FlankPane: host step setForeground", sceneTargetFrame().join(",")); setForeground(scene, true); log("FlankPane: host step foreground done"); }
   // Unique presenter identifier every time: reusing a live name ends SpringBoard.
   const presenter = quiet(() => scene.uiPresentationManager()
     .call("createPresenterWithIdentifier:", "com.yanchu.flankpane." + ++made));
+  log("FlankPane: host step presenter", presenter ? "created" : "none");
   if (!presenter) { if (forward) setForeground(scene, false); return false; }
   hosted = { bid, scene, presenter, forward, view: null, keyboard: null };
   if (!safe("presenter activate", () => { presenter.activate(); return true; })) {
     unhost(); return false;
   }
+  log("FlankPane: host step activated");
   const view = hosted.view = quiet(() => presenter.presentationView());
+  log("FlankPane: host step view", view ? "ok" : "none");
   if (!view) { unhost(); return false; }
   if (has(view, "setCurrentPresentationContext:")) safe("presentation context", () => {
     const context = presenter.presentationContext().mutableCopy();
@@ -360,10 +369,14 @@ function host(bid, scene) {
   });
   view.call("setAlpha:", 0);
   ui.pane.addSubview_(view);
+  log("FlankPane: host step layout");
   layout(); raiseAreas();
+  log("FlankPane: host step layout done");
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
+  log("FlankPane: host step lockKeyboard");
   lockKeyboard();
+  log("FlankPane: host step lock done");
   pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
@@ -947,12 +960,15 @@ function interceptSettings(self, settings) {
   if (curFg === true && frameOk && !curOccluded) return null;   // already ours
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
-  safe("intercept settings", () => {
+  // Any failure while mutating the copy: drop it, orig runs with the
+  // system's original settings untouched (pump-mode ObjC exceptions and
+  // half-mutated settings both end SpringBoard).
+  try {
     if (has(copy, "setForeground:")) copy.setForeground_(true);
     if (has(copy, "setOccluded:")) copy.setOccluded_(false);
     if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
     if (has(copy, "setFrame:")) copy.setFrame_(target);
-  });
+  } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
