@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.2";
+const VERSION = "1.5.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -67,6 +67,7 @@ let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let paneClosing = false;               // minimize animation in flight: keep-alive must not re-show
+let paneAnimating = false;             // open/close motion in flight: defer non-essential main-thread work
 let paneOrigin = null;                 // { bid, rect } icon rect the pane expands from / shrinks to
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
@@ -439,6 +440,7 @@ function forceSceneRelayout(toggle) {
 // via layout(), keyboard lock + fit. Quiet when nothing drifted.
 function reassert(reason, quietLog) {
   if (!hosted || !frame || !ui) return;
+  if (paneAnimating && (reason === "keep-alive" || reason === "open")) return; // main-thread scene/view churn mid-motion = stutter
   safe("reassert " + reason, () => {
     setForeground(hosted.scene, true, quietLog);
     if (hosted.view) {
@@ -599,7 +601,7 @@ function host(bid, scene) {
   pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
-  after(0.3, () => { if (hosted === hh) reassert("open"); });
+  after(0.8, () => { if (hosted === hh) reassert("open"); }); // after .70s opening: reassert mid-animation stutters
   if (pendingNotifResponse && pendingNotifResponse.bid === bid)
     after(0.35, () => { try { submitNotifResponse(); }
                         catch (e) { log("FlankPane notif submit:", String(e)); } });
@@ -608,7 +610,7 @@ function host(bid, scene) {
 function reveal(h, waited) {          // black until first frame; contentState 2 = ready
   if (h !== hosted || !h.view) return;
   if (waited < 1.5 && quiet(() => h.scene.contentState()) !== 2) {
-    after(0.03, () => reveal(h, waited + 0.03)); return;
+    after(0.05, () => reveal(h, waited + 0.05)); return; // 20Hz poll: 33Hz contentState churn competed with opening frames
   }
   h.view.call("setAlpha:", 1);
   hideLaunchIcon(true);                // first frame: native .18s cover fade
@@ -728,10 +730,17 @@ function animatePaneIn() {
   // from the icon's visual 13pt (13/scale in model units) to pane radius.
   // Layer-only CABasicAnimation; no v1.5.0 curves/settle, no CASpring.
   if (!ui) return;
-  paneClosing = false;
+  paneClosing = false; paneAnimating = true;
   clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.tx", "fp.min.ty",
                             "fp.min.corner", "fp.min.opacity"]);
-  if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.min.corner"]);
+  // No shadowPath is settable through the bridge (CGPath is a CF type,
+  // same crash family as CGColor), so CoreAnimation recomputes the
+  // shadow silhouette from live content every frame while scale +
+  // cornerRadius animate -- the intermittent opening stutter (warm
+  // opens with nothing else on the main thread stay smooth). Native
+  // puts the shadow on a separate silhouette layer; JS equivalent is
+  // shadow off during motion, restored when it settles.
+  safe("shadow suspend", () => ui.pane.layer().setShadowOpacity_(0));
   ui.pane.setAlpha_(1);
   const token = ++paneAnimToken;
   const g = paneOriginGeometry(), radius = paneRadius();
@@ -739,23 +748,25 @@ function animatePaneIn() {
   layerAnim(ui.pane, "fp.appear.scale", "transform.scale", g.scale, 1, 0.7, 8);
   layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", g.tx, 0, 0.7, 8);
   layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", g.ty, 0, 0.7, 8);
-  if (g.icon) {
+  // Corner morph on the pane layer only: animating launchCover's
+  // cornerRadius too doubled the offscreen clip pass per frame; the
+  // cover scales with the pane so its corners morph visually anyway.
+  if (g.icon)
     layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.7, 8);
-    if (ui.launchCover)
-      layerAnim(ui.launchCover, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.7, 8);
-  }
   log(g.icon ? "FlankPane: launch opening icon expand .70s scale " + g.scale.toFixed(3) +
         " corner morph " + cornerFrom + "->" + radius + " spring overshoot"
       : "FlankPane: launch opening corner pop .70s scale .01 from bottom-right spring overshoot");
   after(0.75, () => { if (token === paneAnimToken && ui) {
+    paneAnimating = false;
     clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty", "fp.appear.corner"]);
-    if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.appear.corner"]);
+    applyNativeShadow();               // shadow back once motion settles
   } });
 }
 function animatePaneOut(done) {          // minimize: shrink back to icon + fade, .38s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
-  paneClosing = true;
+  paneClosing = true; paneAnimating = true;
+  safe("shadow suspend", () => ui.pane.layer().setShadowOpacity_(0)); // see animatePaneIn
   const g = paneOriginGeometry(), radius = paneRadius();
   const cornerTo = g.icon ? Math.round(13 / g.scale * 10) / 10 : radius;
   layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, g.scale, 0.38, 9);
@@ -763,8 +774,6 @@ function animatePaneOut(done) {          // minimize: shrink back to icon + fade
     layerAnim(ui.pane, "fp.min.tx", "transform.translation.x", 0, g.tx, 0.38, 9);
     layerAnim(ui.pane, "fp.min.ty", "transform.translation.y", 0, g.ty, 0.38, 9);
     layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.38, 9);
-    if (ui.launchCover)
-      layerAnim(ui.launchCover, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.38, 9);
     log("FlankPane: minimize icon shrink .38s scale " + g.scale.toFixed(3) +
         " corner morph " + radius + "->" + cornerTo);
   }
@@ -778,7 +787,7 @@ function animatePaneOut(done) {          // minimize: shrink back to icon + fade
     ui.pane.setAlpha_(0);
     clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.tx", "fp.min.ty",
                               "fp.min.corner", "fp.min.opacity"]);
-    if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.min.corner"]);
+    paneAnimating = false;
     done();
   });
 }
@@ -1016,7 +1025,7 @@ function layout() {
     // inputs changing; the signature alone then blocks the correction
     // forever and the page stays misaligned. Verify actual geometry
     // when readable and fall through only on real drift.
-    if (!hosted || !hosted.view) return;
+    if (!hosted || !hosted.view || paneAnimating) return; // drift reads mid-motion cost frames; next layout corrects
     const b = has(hosted.view, "bounds") ? quiet(() => hosted.view.bounds()) : null;
     const c = has(hosted.view, "center") ? quiet(() => hosted.view.center()) : null;
     const bOk = !Array.isArray(b) ||
