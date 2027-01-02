@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.1";
+const VERSION = "1.5.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -67,6 +67,7 @@ let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let paneClosing = false;               // minimize animation in flight: keep-alive must not re-show
+let paneOrigin = null;                 // { bid, rect } icon rect the pane expands from / shrinks to
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
 let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
@@ -705,37 +706,68 @@ function layerAnim(view, key, path, from, to, dur, curve) {
 function clearLayerAnims(view, keys) {
   keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
 }
-function animatePaneIn() {
-  // Native launch/opening motion, default AnimationStyle=1 (corner pop,
-  // FPPanelAnimationStyle.h + FPHost collapsedPanelTransform/beginPanelMotion):
-  // collapsed scale .01 with the pane centre at the screen bottom-right
-  // corner, opening .70s spring damping .60 velocity 1 easeOut, alpha 1
-  // throughout. The launch cover plays this opening once when it becomes
-  // visible (beginLaunchCoverOpeningIfVisible); mounting the real app does
-  // NOT replay it. Safe JS equivalent: layer-only CABasicAnimation scale +
-  // translation with curve 8 spring-overshoot timing (bezier y>1, ~10%
-  // overshoot = native damping .60; CASpringAnimation rebooted the phone
-  // in v0.8.0, never reintroduce it). Plain easeOut felt stiff (v1.4.7).
-  if (!ui) return;
-  paneClosing = false;
-  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
-  ui.pane.setAlpha_(1);
-  const token = ++paneAnimToken;
+function paneOriginGeometry() {
+  // Video/iOS launch motion: expand from the tapped icon rect and shrink
+  // back to it. Only presentation geometry is derived here; model frame,
+  // layout and hosting are untouched. No icon rect (settings/notification
+  // open) keeps the proven v1.5.1 bottom-right corner pop exactly.
   const [sw, sh] = screenSize();
   const cx = frame ? frame[0] + frame[2] / 2 : sw / 2;
   const cy = frame ? frame[1] + frame[3] / 2 : sh / 2;
-  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.01, 1, 0.7, 8);
-  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", sw - cx, 0, 0.7, 8);
-  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", sh - cy, 0, 0.7, 8);
-  log("FlankPane: launch opening corner pop .70s scale .01 from bottom-right spring overshoot");
-  after(0.75, () => { if (token === paneAnimToken && ui)
-    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty"]); });
+  const r = paneOrigin && paneOrigin.bid === openBid ? paneOrigin.rect : null;
+  if (!r || !frame) return { scale: 0.01, tx: sw - cx, ty: sh - cy, icon: false };
+  const scale = Math.min(0.35, Math.max(0.08, r[2] / frame[2]));
+  return { scale, tx: r[0] + r[2] / 2 - cx, ty: r[1] + r[3] / 2 - cy, icon: true };
 }
-function animatePaneOut(done) {          // minimize: spring-anticipation shrink + fade, .38s
+function paneRadius() {
+  return Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
+}
+function animatePaneIn() {
+  // v1.5.1-safe timing/curve retained (.70s curve 8); only the start
+  // rect changes: icon-sized at the icon centre, corner radius morphing
+  // from the icon's visual 13pt (13/scale in model units) to pane radius.
+  // Layer-only CABasicAnimation; no v1.5.0 curves/settle, no CASpring.
+  if (!ui) return;
+  paneClosing = false;
+  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.tx", "fp.min.ty",
+                            "fp.min.corner", "fp.min.opacity"]);
+  if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.min.corner"]);
+  ui.pane.setAlpha_(1);
+  const token = ++paneAnimToken;
+  const g = paneOriginGeometry(), radius = paneRadius();
+  const cornerFrom = g.icon ? Math.round(13 / g.scale * 10) / 10 : radius;
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", g.scale, 1, 0.7, 8);
+  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", g.tx, 0, 0.7, 8);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", g.ty, 0, 0.7, 8);
+  if (g.icon) {
+    layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.7, 8);
+    if (ui.launchCover)
+      layerAnim(ui.launchCover, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.7, 8);
+  }
+  log(g.icon ? "FlankPane: launch opening icon expand .70s scale " + g.scale.toFixed(3) +
+        " corner morph " + cornerFrom + "->" + radius + " spring overshoot"
+      : "FlankPane: launch opening corner pop .70s scale .01 from bottom-right spring overshoot");
+  after(0.75, () => { if (token === paneAnimToken && ui) {
+    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty", "fp.appear.corner"]);
+    if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.appear.corner"]);
+  } });
+}
+function animatePaneOut(done) {          // minimize: shrink back to icon + fade, .38s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true;
-  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.38, 9);
+  const g = paneOriginGeometry(), radius = paneRadius();
+  const cornerTo = g.icon ? Math.round(13 / g.scale * 10) / 10 : radius;
+  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, g.scale, 0.38, 9);
+  if (g.icon) {
+    layerAnim(ui.pane, "fp.min.tx", "transform.translation.x", 0, g.tx, 0.38, 9);
+    layerAnim(ui.pane, "fp.min.ty", "transform.translation.y", 0, g.ty, 0.38, 9);
+    layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.38, 9);
+    if (ui.launchCover)
+      layerAnim(ui.launchCover, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.38, 9);
+    log("FlankPane: minimize icon shrink .38s scale " + g.scale.toFixed(3) +
+        " corner morph " + radius + "->" + cornerTo);
+  }
   layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.38, 9);
   after(0.4, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
@@ -744,7 +776,9 @@ function animatePaneOut(done) {          // minimize: spring-anticipation shrink
     // while visible (native cancelPresentationAnimation order).
     ui.pane.setHidden_(true); setChromeVisible(false);
     ui.pane.setAlpha_(0);
-    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.tx", "fp.min.ty",
+                              "fp.min.corner", "fp.min.opacity"]);
+    if (ui.launchCover) clearLayerAnims(ui.launchCover, ["fp.min.corner"]);
     done();
   });
 }
@@ -1177,7 +1211,7 @@ function highlightSidebarAt(point) {
 }
 
 // ---- open / minimize / close ----
-function openPane(bid) {
+function openPane(bid, originRect) {
   if (!enabled || !bid) return;
   bid = String(bid);
   if (pendingBid) {                    // an open is already in flight: no double host
@@ -1187,6 +1221,9 @@ function openPane(bid) {
   if (openBid === bid && hosted) { closePane(); return; }
   if (bid === frontApp) { log("FlankPane:", bid, "is already open full screen, not hosting it"); return; }
   if (!build()) return;
+  const originIdx = sidebarBids.indexOf(bid);
+  const rect = originRect || (originIdx >= 0 ? sidebarRowFrames[originIdx] : null);
+  paneOrigin = rect ? { bid, rect: rect.slice() } : null;
   const switching = !!hosted;
   if (switching) log("FlankPane: switching from", openBid, "to", bid, "-- tearing down first");
   closePane();                                   // one pane at a time
@@ -1270,7 +1307,7 @@ function onPan(g, kind) {
     if (state === 3) {
       const hit = triggerDrag.hit, opened = triggerDrag.opened;
       triggerDrag = null; highlightSidebarAt(null);
-      if (hit >= 0 && sidebarBids[hit]) { hideSidebar(); openPane(sidebarBids[hit]); }
+      if (hit >= 0 && sidebarBids[hit]) { const r = sidebarRowFrames[hit]; hideSidebar(); openPane(sidebarBids[hit], r); }
       else if (!opened && t[0] < -20) showSidebar();
     }
     return;
@@ -1325,9 +1362,9 @@ function gestured(name, g) {
     else minimizePane();
   }
   else if (name.indexOf("fp-pick-") === 0) {
-    const bid = sidebarBids[Number(name.slice(8))];
+    const idx = Number(name.slice(8)), bid = sidebarBids[idx], r = sidebarRowFrames[idx];
     hideSidebar();
-    if (bid) openPane(bid);
+    if (bid) openPane(bid, r);
   } else onPan(g, name);
 }
 hook(TARGET, ACTION, (self, orig, recognizer) => {
@@ -2169,16 +2206,29 @@ hook("SBIconView", "applicationShortcutItems", (self, orig) => {
   });
   return items;
 });
-function handleShortcut(item, bid) {
+function iconRectOf(iconView) {
+  // Standard UIView geometry only, fully guarded; implausible rects fall
+  // back to the v1.5.1 corner pop rather than animating from a wrong spot.
+  const bounds = iconView && has(iconView, "bounds") ? parseFrame(quiet(() => iconView.bounds())) : null;
+  const rect = bounds && has(iconView, "convertRect:toView:")
+    ? parseFrame(quiet(() => iconView.convertRect_toView_(bounds, null))) : null;
+  if (!rect) return null;
+  const [sw, sh] = screenSize();
+  const cx = rect[0] + rect[2] / 2, cy = rect[1] + rect[3] / 2;
+  return rect[2] >= 24 && rect[2] <= 120 && rect[3] >= 24 && rect[3] <= 120 &&
+         cx >= 0 && cx <= sw && cy >= 0 && cy <= sh ? rect : null;
+}
+function handleShortcut(item, bid, iconView) {
   if (!item || safe("shortcut type", () => item.type()) !== TYPE) return false;
   const targetBid = bid || safe("shortcut bundle", () => item.bundleIdentifierToLaunch());
-  if (targetBid) after(0.35, () => openPane(String(targetBid)));
+  const rect = iconRectOf(iconView);
+  if (targetBid) after(0.35, () => openPane(String(targetBid), rect));
   return true;
 }
 hook("SBHIconViewApplicationShortcutsContextMenuProvider",
      "shouldActivateApplicationShortcutItem:atIndex:forIconView:",
      (self, orig, item, index, iconView) => {
-       try { if (handleShortcut(item, null)) return false; }
+       try { if (handleShortcut(item, null, iconView)) return false; }
        catch (e) { log("FlankPane shortcut:", String(e)); }
        return orig(item, index, iconView);
      });
@@ -2186,7 +2236,7 @@ hook("+SBHIconViewApplicationShortcutsContextMenuProvider",
      "activateShortcut:withBundleIdentifier:forIconView:",
      (self, orig, item, bid, iconView) => {
        let handled = false;
-       try { handled = handleShortcut(item, bid); }
+       try { handled = handleShortcut(item, bid, iconView); }
        catch (e) { log("FlankPane shortcut:", String(e)); }
        if (!handled) orig(item, bid, iconView);
      });
