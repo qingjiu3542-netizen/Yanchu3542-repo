@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.0";
+const VERSION = "1.6.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -951,8 +951,8 @@ function build() {
   ui.sidebar.layer().setCornerRadius_(32);   // capsule, system liquid glass rail
   ui.sidebar.setHidden_(true);
   win.addSubview_(ui.sidebar);
-  // In-sidebar settings panel (gear at rail bottom): same prefs the
-  // jinsb settings page edits, adjustable without leaving the sidebar.
+  // Settings panel (gear inside the four-grid app panel): same prefs
+  // the jinsb settings page edits. No separate gear row on the rail.
   ui.settingsPanel = cls("UIView").alloc().initWithFrame_([0, 0, 280, 520]);
   ui.settingsPanel.setBackgroundColor_(color("systemBackgroundColor").colorWithAlphaComponent_(0.96));
   ui.settingsPanel.setClipsToBounds_(true);
@@ -1155,7 +1155,7 @@ function sidebarSections() {
 }
 function sidebarApps() { return sidebarSections().bids; }
 
-// ---- in-sidebar settings (gear) ----
+// ---- settings (gear inside four-grid app panel) ----
 const SETTING_ROWS = [
   { key: "width", title: "浮窗宽度", kind: "num", min: 40, max: 98, step: 2, def: 92, unit: "%" },
   { key: "cornerRadius", title: "浮窗圆角", kind: "num", min: 0, max: 60, step: 2, def: 32, unit: "" },
@@ -1222,7 +1222,7 @@ function adjustSetting(i, action) {
       Math.round((cur + (action === "plus" ? row.step : -row.step)) * 100) / 100));
     setPref(row.key, next);
   }
-  log("FlankPane: settings", row.key, settingValue(row), "(sidebar gear panel)");
+  log("FlankPane: settings", row.key, settingValue(row), "(app panel gear)");
   applySettingSideEffects(row.key);
   if (settingsShown) showSettingsPanel();
 }
@@ -1252,7 +1252,7 @@ function showSettingsPanel() {
   ui.settingsPanel.setHidden_(false);
   ui.window.setHidden_(false);
   settingsShown = true;
-  log("FlankPane: settings panel shown (sidebar gear)");
+  log("FlankPane: settings panel shown (app panel gear)");
 }
 function hideSettingsPanel() {
   settingsShown = false;
@@ -1321,6 +1321,18 @@ function showAppPanel(query) {
   const px = Math.max(8, sw - 64 - 8 - w - 12), py = Math.round((sh - h) / 2);
   each(ui.appPanel.subviews(), sub => sub.removeFromSuperview());
   ui.appPanel.addSubview_(settingLabel("应用", [16, 12, 120, 28], 18, 0));
+  // Settings gear lives inside the four-grid panel (Perez), not on rail.
+  const gearBtn = settingButton("设置", [w - 132, 10, 56, 32], "fp-settings");
+  const gearImg = quiet(() => cls("UIImage").call("systemImageNamed:", "gearshape.fill"));
+  if (gearImg) {
+    const gi = cls("UIImageView").alloc().initWithFrame_([6, 6, 20, 20]);
+    gi.setImage_(gearImg);
+    quiet(() => gi.setTintColor_(color("labelColor")));
+    gi.setContentMode_(1);
+    gi.setUserInteractionEnabled_(false);
+    gearBtn.addSubview_(gi);
+  }
+  ui.appPanel.addSubview_(gearBtn);
   ui.appPanel.addSubview_(settingButton("关闭", [w - 68, 10, 52, 32], "fp-apps-close"));
   appSearchField = cls("UITextField").alloc().initWithFrame_([16, 48, w - 32, 36]);
   quiet(() => appSearchField.setPlaceholder_("搜索应用"));
@@ -1408,7 +1420,7 @@ function showSidebar() {
   const sections = sidebarSections(), bids = sections.bids;
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
   const sepExtra = (sections.recent.length && sections.fixed.length) ? 17 : 0;
-  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 124 + sepExtra; // + gear + four-grid rows
+  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 64 + sepExtra; // + four-grid row only
   const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
@@ -1480,25 +1492,9 @@ function showSidebar() {
     const hold = gesture("UILongPressGestureRecognizer", "fp-pin-" + i, row);
     quiet(() => hold.setMinimumPressDuration_(0.45));
   });
-  // Gear row at rail bottom: opens the in-sidebar settings panel.
-  const gear = cls("UIView").alloc().initWithFrame_([10, 10 + bids.length * 60 + sepExtra, 44, 44]);
-  gear.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
-  gear.layer().setCornerRadius_(22);
-  gear.setClipsToBounds_(true);
-  const gearImg = quiet(() => cls("UIImage").call("systemImageNamed:", "gearshape.fill"));
-  if (gearImg) {
-    const gi = cls("UIImageView").alloc().initWithFrame_([10, 10, 24, 24]);
-    gi.setImage_(gearImg);
-    quiet(() => gi.setTintColor_(color("labelColor")));
-    gi.setContentMode_(1);
-    gi.setUserInteractionEnabled_(false);
-    gear.addSubview_(gi);
-  } else gear.addSubview_(settingLabel("设置", [2, 12, 40, 20], 13, 1));
-  ui.sidebar.addSubview_(gear);
-  gesture("UITapGestureRecognizer", "fp-settings", gear);
   // Four-grid row at the very bottom (photo): opens the app panel
-  // (search / recent / all apps); tap opens pane, long-press pins.
-  const grid = cls("UIView").alloc().initWithFrame_([10, 70 + bids.length * 60 + sepExtra, 44, 44]);
+  // (search / recent / all apps + settings gear inside); tap opens pane, long-press pins.
+  const grid = cls("UIView").alloc().initWithFrame_([10, 10 + bids.length * 60 + sepExtra, 44, 44]);
   grid.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
   grid.layer().setCornerRadius_(22);
   grid.setClipsToBounds_(true);
