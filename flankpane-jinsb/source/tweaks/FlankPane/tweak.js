@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.25";
+const VERSION = "1.6.26";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -203,6 +203,24 @@ function frontmostOrientation() {
       "sceneID:" + frontBid + "-default"));
     foreground = readSceneOrientation(scene);
     if (foreground) return { direction: foreground, reason: "foreground.uniqueScene", frontBid };
+  }
+  // v1.6.26: v1.6.19 (direction worked on device) also tried the
+  // frontDisplayDidChange app via sceneOf; v1.6.25 dropped that route
+  // and the trigger stayed portrait in a landscape game (photo) --
+  // _accessibilityFrontMostApplication alone does not always yield the
+  // game scene. Restore the frontApp route (sceneOf is hoisted).
+  if (frontApp && String(frontApp) !== "com.apple.springboard" &&
+      !(hosted && String(frontApp) === hosted.bid)) {
+    foregroundApp = true; frontBid = String(frontApp);
+    foreground = readSceneOrientation(sceneOf(frontBid));
+    if (foreground) return { direction: foreground,
+      reason: "foreground.frontApp", frontBid };
+    // Scene unreadable but a fullscreen app is front and the workspace
+    // just reported landscape: trust the notification only in that
+    // case (never on desktop, where the cache can be stale -- native).
+    if (orientationNotification >= 3)
+      return { direction: orientationNotification,
+        reason: "workspace.notification", frontBid };
   }
   const ws = ui ? ui.scene : windowScene();
   const sceneDir = ws && has(ws, "interfaceOrientation")
@@ -2087,7 +2105,7 @@ function sidebarRowFrame(i) {
   const off = ui && ui.sidebarScroll ? Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0 : 0;
   return [f[0], f[1] - off, f[2], f[3]];
 }
-let lastRailHighlight = -2, railHaptic = null, railHighlightTracks = [];
+let lastRailHighlight = -2, railHighlightTracks = []; // no haptic (Perez)
 function highlightSidebarAt(point) {
   let hit = -1;
   if (point) sidebarRowFrames.forEach((base, i) => { const f = sidebarRowFrame(i);
@@ -2101,11 +2119,6 @@ function highlightSidebarAt(point) {
   // time was the drag-select stutter.
   if (hit === lastRailHighlight) return hit;
   const changed = true;
-  if (hit >= 0) quiet(() => {           // tick as the choice changes
-    if (!railHaptic) railHaptic = cls("UIImpactFeedbackGenerator").alloc()
-      .call("initWithStyle:", 1);
-    if (railHaptic) railHaptic.impactOccurred();
-  });
   // Only rows whose scale/alpha actually change get bridge calls:
   // hit->hit touches 2 rows, entering/leaving the dimmed state all.
   const prevHit = lastRailHighlight;
@@ -2366,6 +2379,7 @@ if (typeof every === "function") every(3, () => {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
     reassert("keep-alive");
+    scheduleOrientation("keep-alive"); // v1.6.19 periodic recheck
     // Present-only apps may never send a down event: if the EXACT
     // keyboard window (didPresent) is hidden/off-screen at a keep-alive
     // tick while we are in typing shape, that is a dismissal -- restore
@@ -2400,6 +2414,7 @@ hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
     frontApp = (display && has(display, "bundleIdentifier"))
       ? quiet(() => display.bundleIdentifier()) : null;
     scheduleOrientation("front-change");
+    after(0.6, () => scheduleOrientation("front-change-settled"));
     if (hosted && frontApp !== hosted.bid) {
       after(0.4, () => reassert("front-change"));
       after(1.2, () => reassert("front-change-settled"));
