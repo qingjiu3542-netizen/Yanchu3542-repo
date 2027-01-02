@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.3";
+const VERSION = "0.4.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -41,8 +41,7 @@ let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signa
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let pillOpen = false, pillToken = 0;   // pill buttons expanded + auto-collapse token
-let keyFrameH = 0, keyEstimated = false, lastShift = -1, freezeToken = 0;
-let lastKeyAt = 0, lastKeySource = "";  // keyboard event dedup (switcher repeats up many times)  // keyboard height (screen pt), 0 = down
+let keyFrameH = 0, keyEstimated = false, lastShift = -1;  // keyboard height (screen pt), 0 = down
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -243,7 +242,7 @@ function fitKeyboard(win) {
   const layer = quiet(() => win.layer());
   if (!layer) return;
   const sig = [k, tx, ty].map(n => n.toFixed(2)).join("/");
-  if (sig === keysFit && keysLayer) { keysLayer = layer; return; }  // pump proxies differ per call; sig decides
+  if (layer === keysLayer && sig === keysFit) return;   // keep-alive reasserts quietly
   keysFit = sig;
   const values = [k, tx, ty];
   KEY_PATHS.forEach((path, i) => {
@@ -495,24 +494,6 @@ function layout() {
   ui.grip.setFrame_([w - 30, h - 30, 30, 30]);
   if (hosted && hosted.view) {
     const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
-    // Anti-flash (only change from the known-good 0.3.8): on a keyboard
-    // transition the identity reset below can render one unscaled frame
-    // (the page zooms once). Pin the layer's presentation scale at k with a
-    // short constant animation, same never-ending-animation trick as the
-    // keyboard fit, so the model values can change underneath without the
-    // intermediate state ever being displayed. Layout order is untouched.
-    if (lastShift >= 0 && Math.round(geo.shift) !== lastShift) {
-      const layer = quiet(() => hosted.view.layer());
-      if (layer) {
-        const a = cls("CABasicAnimation").call("animationWithKeyPath:", "transform.scale");
-        a.call("setFromValue:", k); a.call("setToValue:", k);
-        a.call("setDuration:", 0.35); a.call("setRemovedOnCompletion:", false);
-        layer.call("addAnimation:forKey:", a, "flankpane.freezeScale");
-        const token = ++freezeToken;
-        after(0.4, () => { if (token === freezeToken)
-          safe("unfreeze scale", () => layer.call("removeAnimationForKey:", "flankpane.freezeScale")); });
-      }
-    }
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, sw, geo.sceneH]);
     // Extended scene (see keyboardGeometry): displayed view height is
@@ -708,10 +689,7 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 });
 
 // Keep the pane foreground and the keyboard locked while it is up.
-if (typeof every === "function") every(3, () => {
-  if (Date.now() - lastKeyAt < 500) return;   // not during a keyboard transition
-  reassert("keep-alive");
-});
+if (typeof every === "function") every(3, () => reassert("keep-alive"));
 // Going home backgrounds every app, the hosted one too: re-foreground after.
 hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   orig();
@@ -794,7 +772,7 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
 });
 // Keyboard up/down from two sources (PullOver-proved): the arbiter is told about
-// every app's keyboard, the switcher gets a frame for some. v0.3.7 heard neither
+// every app's keyboard, the switcher gets a frame for some. v0.3.8 heard neither
 // on device (no log at all), so every event logs and frame parsing accepts the
 // shapes the pump may hand back (array, {x,y,width,height}, NSValue, origin/size).
 function parseFrame(v) {
@@ -811,29 +789,17 @@ function parseFrame(v) {
 function keyboardAt(source, up, rawFrame) {
   const f = parseFrame(rawFrame);
   const [, sh] = screenSize();
+  log("FlankPane: keyboard", up ? "up" : "down", "from", source,
+      "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
   if (!hosted || minimizedBid) return;
-  const now = Date.now();
   if (up) {
     const real = f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
-    const newH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
-    // The switcher repeats "up" a dozen times per keyboard; each repeat used
-    // to re-layout and flash the page. Same keyboard (height within 20pt,
-    // e.g. candidate-bar tweaks) or a repeat within 0.5s is not a new event.
-    if (keyFrameH > 0 && (Math.abs(newH - keyFrameH) < 20 ||
-        (source === lastKeySource && now - lastKeyAt < 500))) return;
-    log("FlankPane: keyboard up from", source,
-        "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
-    keyFrameH = newH;
+    keyFrameH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
-    lastKeyAt = now; lastKeySource = source;
     reassert("keyboard-up", true);   // writes extended sceneH + layout + fit
   } else {
-    if (keyFrameH === 0) return;     // repeated down
-    log("FlankPane: keyboard down from", source,
-        "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    lastKeyAt = now; lastKeySource = source;
     reassert("keyboard-down", true); // restores base sceneH + layout
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
