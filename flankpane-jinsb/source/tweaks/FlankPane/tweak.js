@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.5";
+const VERSION = "0.8.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -474,25 +474,43 @@ function animate(seconds, curve, change) {
     } finally { view.call("commitAnimations"); }
   });
 }
+// Pane appear/minimize use the v0.7.9 layer-only animations exactly:
+// beginAnimations is a global context, so a keyboard shift setCenter issued
+// while the pane animation ran got captured into it and the chat box lagged
+// the keyboard (sync regression after v0.8.3). Layer animations touch only
+// presentation, never model geometry, so keyboard timing is untouched.
+function layerAnim(view, key, path, from, to, dur) {
+  safe("layer anim", () => {
+    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
+    a.call("setFromValue:", from); a.call("setToValue:", to);
+    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
+    a.call("setFillMode:", "forwards");
+    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"));
+    if (tf) a.call("setTimingFunction:", tf);
+    view.layer().call("addAnimation:forKey:", a, key);
+  });
+}
+function clearLayerAnims(view, keys) {
+  keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
+}
 function animatePaneIn() {
   if (!ui) return;
   paneClosing = false;
-  ++paneAnimToken;
-  ui.pane.setTransform_([0.85, 0, 0, 0.85, 0, -34]);
-  ui.pane.setAlpha_(0.84);
-  animate(0.5, 2, () => {
-    ui.pane.setTransform_([1, 0, 0, 1, 0, 0]);
-    ui.pane.setAlpha_(1);
-  });
+  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+  ui.pane.setAlpha_(1);
+  const token = ++paneAnimToken;
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
+  layerAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.5);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", -34, 0, 0.5);
+  after(0.55, () => { if (token === paneAnimToken && ui)
+    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.opacity", "fp.appear.ty"]); });
 }
 function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true;
-  animate(0.3, 2, () => {
-    ui.pane.setTransform_([0.01, 0, 0, 0.01, 0, 0]);
-    ui.pane.setAlpha_(0);
-  });
+  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3);
+  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.3);
   after(0.32, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
     // Hide before unhosting so teardown never flashes content; model
@@ -500,6 +518,7 @@ function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
     // while visible (native cancelPresentationAnimation order).
     ui.pane.setHidden_(true); setChromeVisible(false);
     ui.pane.setAlpha_(0);
+    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
     done();
   });
 }
@@ -1510,7 +1529,10 @@ function parseFrame(v) {
 function applyKeyboardShift() {
   if (!hosted || !hosted.view || !frame) return;
   const geo = keyboardGeometry();
+  const view = cls("UIView");
+  quiet(() => view.call("setAnimationsEnabled:", false));
   quiet(() => hosted.view.setCenter_([frame[2] / 2, frame[3] / 2 - geo.shift]));
+  quiet(() => view.call("setAnimationsEnabled:", true));
 }
 function logAvoid() {
   const geo = keyboardGeometry();
