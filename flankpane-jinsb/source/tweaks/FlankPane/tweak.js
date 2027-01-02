@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.5";
+const VERSION = "0.4.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -986,15 +986,20 @@ function parseFrame(v) {
   }
   return null;
 }
+let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
 function keyboardAt(source, up, rawFrame) {
   const f = parseFrame(rawFrame);
   const [, sh] = screenSize();
+  const real = up && f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
+  const keyH = up ? (real || Math.round(sh * 0.38)) : 0;
+  if (hosted && !minimizedBid && lastKeyUp === !!up &&
+      (!up || Math.abs(keyH - lastKeyH) < 20)) return;
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
       "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
   if (!hosted || minimizedBid) return;
+  lastKeyUp = !!up; lastKeyH = keyH;
   if (up) {
-    const real = f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
-    keyFrameH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
+    keyFrameH = keyH;   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
     reassert("keyboard-up", true);   // writes extended sceneH + layout + fit
