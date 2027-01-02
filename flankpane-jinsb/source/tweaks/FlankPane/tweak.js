@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.3";
+const VERSION = "0.9.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -207,11 +207,17 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // equivalent -- and on device (v0.9.2 log) the override WAS written
 // (display override bounds 414x736, restored on unhost) yet Douyin's
 // comment bar stayed covered with shift only 7: the system did not
-// take over avoidance for the resized canvas. Safe fallback, applied
-// once per up transition and frozen across layout switches (no
-// re-bounce): shift = keyH*(kf-k) scale difference + one input-bar
-// clearance of 64 canvas pt scaled by k, travelling with the keyboard
-// via the fp.shift sync animation. Scene frame never changes for
+// take over avoidance for the resized canvas. But JS still deviated
+// from native in two places (Perez: keyboard derivation can do it):
+// scene frame was bottom-aligned [0,sh-canvasH,414,736] while native
+// FPNativeFrame/FP388FixedTarget require origin (0,0), and the derived
+// displayConfiguration came from the scene settings while native
+// (systemHostMode) derives it from UIScreen.mainScreen
+// (mainScreenDisplayCopyWithOverrideBounds). v0.9.4 matches native
+// exactly: frame [0,0,414,736], mainScreen-derived override bounds =
+// canvas, no input-bar clearance -- shift is only the kf-k scale
+// difference, travelling with the keyboard via fp.shift sync, frozen
+// across layout switches. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -219,10 +225,11 @@ function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
   const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
   const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
-  // Origin clamped non-negative (v0.5.2 used sceneX -6 on device; a negative
-  // scene origin is a respring suspect). Bottom alignment is what makes
-  // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
-  // sceneX only shifts the canvas sideways, never the vertical overlap.
+  // Native frame origin is (0,0) (FPNativeFrame, FP388FixedTarget x/y==0):
+  // the derived display bounds and the scene frame share one coordinate
+  // reference, which is what lets the system dock the keyboard to the
+  // canvas bottom. Bottom-aligning (sceneY=sh-canvasH, <=v0.9.3) offset
+  // that reference and the app never lifted its input (Douyin covered).
   // v0.6.2: scene frame width == canvas width (414), origin x = 0, exactly
   // as before the v0.5.9 width clamp. Clamping frame width to the screen
   // (402) while bounds stayed 414 shifted content left with a black bar on
@@ -230,7 +237,7 @@ function canvasGeometry() {
   const sceneW = canvasW;
   return { sw, sh, canvasW, canvasH, sceneW,
            sceneX: 0,
-           sceneY: Math.max(0, sh - canvasH) };
+           sceneY: 0 };
 }
 function keyboardGeometry() {
   const c = canvasGeometry();
@@ -238,7 +245,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // scale diff + input-bar clearance (above)
+  const shift = keyFrameH ? keyFrameH * (kf - k) : 0; // scale diff only; system docks to derived canvas
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -248,17 +255,22 @@ function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
 // hosted, restore the original when handing the scene back.
 let origDisplay = null, displayOverrideLogged = false;
 function applyDisplayOverride(copy, current) {
-  if (!has(copy, "setDisplayConfiguration:") || !has(current, "displayConfiguration")) return;
-  const source = quiet(() => current.displayConfiguration());
-  if (!source || !has(source, "copyWithOverrideBounds:")) return;
-  if (!origDisplay) origDisplay = source;
+  if (!has(copy, "setDisplayConfiguration:") || typeof copy.call !== "function") return;
+  const original = quiet(() => current.displayConfiguration());
+  // Native derives from UIScreen.mainScreen (systemHostMode), not from
+  // the scene's own (possibly already-derived) configuration.
+  const main = quiet(() => cls("UIScreen").mainScreen());
+  const source = (main && has(main, "displayConfiguration") &&
+                  quiet(() => main.displayConfiguration())) || original;
+  if (!source || !has(source, "copyWithOverrideBounds:") || typeof source.call !== "function") return;
+  if (!origDisplay) origDisplay = original || source;
   const c = canvasGeometry();
   const repl = quiet(() => source.call("copyWithOverrideBounds:", [0, 0, c.canvasW, c.canvasH]));
   if (!repl) return;
   copy.call("setDisplayConfiguration:", repl);
   if (!displayOverrideLogged) { displayOverrideLogged = true;
     log("FlankPane: display override bounds", c.canvasW + "x" + c.canvasH,
-        "(native keyboard coordinate reference)"); }
+        "(mainScreen-derived, native keyboard reference)"); }
 }
 function restoreDisplay(copy) {
   if (!origDisplay || !has(copy, "setDisplayConfiguration:")) return;
