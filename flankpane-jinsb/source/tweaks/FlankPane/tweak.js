@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.8";
+const VERSION = "0.9.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -264,7 +264,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH ? keyFrameH * (kf - k) + (RESIDENT ? 0 : 64 * k) : 0; // resident: system takeover, scale diff only; pump: +64*k fallback (v0.9.4 log)
+  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // fallback both modes: resident log v0.9.7 (jinsb 2.6.0 STAY) shift 7 still covered, system did not dock to derived canvas
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -1952,5 +1952,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    (RESIDENT ? "keyboard system takeover (derived canvas, shift = scale diff only)"
-              : "keyboard lock + fallback avoidance shift") + ")");
+    "keyboard lock + fallback avoidance shift (resident takeover disproven by v0.9.7 log)" + ")");
