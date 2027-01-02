@@ -82,6 +82,15 @@
    "default": false
   },
   {
+   "key": "edgeThickness",
+   "title": "四边厚度",
+   "kind": "slider",
+   "default": 16,
+   "min": 2,
+   "max": 60,
+   "step": 1
+  },
+  {
    "key": "edgeDebug",
    "title": "四边区域调试",
    "kind": "switch",

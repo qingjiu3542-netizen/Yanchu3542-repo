@@ -526,8 +526,9 @@ function layout() {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
-  if (ui.edges) {                     // 16pt bands centred on each border
-    const t = 16;
+  if (ui.edges) {                     // bands centred on each border; native
+    // EdgeThickness pref ("四边厚度", default 16, range 2-60)
+    const t = Math.min(60, Math.max(2, Number(pref("edgeThickness")) || 16));
     ui.edges.top.setFrame_([x, y - t / 2, w, t]);
     ui.edges.bottom.setFrame_([x, y + h - t / 2, w, t]);
     ui.edges.left.setFrame_([x - t / 2, y, t, h]);
@@ -1051,6 +1052,7 @@ onPrefs(() => {
   safe("trigger pref", () => {
     if (!build()) return;
     layoutTrigger();
+    if (openBid && !minimizedBid) layout();   // edge thickness applies live
     if (pref("trigger") === false) hideSidebar();
   });
 });
