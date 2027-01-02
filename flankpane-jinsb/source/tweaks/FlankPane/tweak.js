@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.5";
+const VERSION = "1.4.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -585,6 +585,8 @@ function host(bid, scene) {
       Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32)));
   });
   ui.pane.addSubview_(view);
+  if (ui.launchCover && !quiet(() => ui.launchCover.isHidden()))
+    ui.pane.bringSubviewToFront_(ui.launchCover); // icon until first frame
   log("FlankPane: host step layout");
   lastLayoutSig = ""; layout(); raiseAreas();
   log("FlankPane: host step layout done");
@@ -608,6 +610,8 @@ function reveal(h, waited) {          // black until first frame; contentState 2
     after(0.03, () => reveal(h, waited + 0.03)); return;
   }
   h.view.call("setAlpha:", 1);
+  hideLaunchIcon();                    // first frame ready: icon cover off
+  log("FlankPane: launch icon hidden (first frame)", h.bid);
 }
 function unhost() {
   if (unhosting) { log("FlankPane: unhost skipped (already tearing down)"); return; }
@@ -619,6 +623,7 @@ function unhost() {
     endKeyboard();                    // release lock once (PullOver)
     if (enabled) after(0.4, unfitKeyboard); else unfitKeyboard();
     hosted = null;                    // hooks re-entering during teardown see no host
+    hideLaunchIcon();
     if (h.view) safe("remove hosted view", () => h.view.removeFromSuperview());
     safe("presenter deactivate", () => h.presenter.deactivate());
     log("FlankPane: presenter deactivated", h.bid);
@@ -720,6 +725,43 @@ function gesture(kind, name, view) {
   view.addGestureRecognizer_(g);
   return g;
 }
+// Native shadow (FPShadow417.h + FPPreferencesDefaults.h): ShowShadow on,
+// ShadowRadius 14.2, offset zero, opacity .22 light / .35 dark, on a
+// separate silhouette layer. JS equivalent: pane layer scalars only --
+// never shadowColor/CGColor/borderColor (bridge crash, v1.1.0). The native
+// hairline edge (edgeAlpha .06/.25) needs borderColor, so it is omitted.
+function applyNativeShadow() {
+  if (!ui || !ui.pane) return;
+  const dark = Number(quiet(() => ui.pane.traitCollection().userInterfaceStyle())) === 2;
+  safe("native shadow", () => {
+    ui.pane.layer().setShadowRadius_(14.2);
+    ui.pane.layer().setShadowOpacity_(dark ? 0.35 : 0.22);
+    ui.pane.layer().setShadowOffset_([0, 0]);
+  });
+}
+// Native launch cover (FPHost beginLaunchLoading/requestLaunchResource):
+// systemBackground cover over the pane with the app icon 62x62 centred,
+// aspect-fit, no hit-testing, until the first frame reveals. JS previously
+// had NO placeholder at all -- pane background + alpha-0 hosted view --
+// which is why cold launch showed a blank pane with no icon.
+function layoutLaunchCover() {
+  if (!ui || !ui.launchCover || !frame) return;
+  ui.launchCover.setFrame_([0, 0, frame[2], frame[3]]);
+  ui.launchIcon.setFrame_([(frame[2] - 62) / 2, (frame[3] - 62) / 2, 62, 62]);
+}
+function showLaunchIcon(bid) {
+  if (!ui || !ui.launchCover) return;
+  const img = iconOf(bid);
+  if (img) ui.launchIcon.setImage_(img);
+  layoutLaunchCover();
+  ui.launchCover.setAlpha_(1);
+  ui.launchCover.setHidden_(false);
+  ui.pane.bringSubviewToFront_(ui.launchCover);
+  log("FlankPane: launch icon shown for", bid, img ? "(62x62 centred)" : "(no icon image)");
+}
+function hideLaunchIcon() {
+  if (ui && ui.launchCover) ui.launchCover.setHidden_(true);
+}
 function build() {
   if (ui) return true;
   const scene = windowScene();
@@ -745,11 +787,24 @@ function build() {
   // Safe layer scalars only -- never shadowColor/CGColor (bridge crash).
   ui.pane.setClipsToBounds_(false);
   ui.pane.layer().setCornerRadius_(radius);
-  ui.pane.layer().setShadowRadius_(18);
-  ui.pane.layer().setShadowOpacity_(0.45);
-  ui.pane.layer().setShadowOffset_([0, 8]);
+  applyNativeShadow();
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
+  // Launch cover inside the pane (native launchLoadingView): covers the
+  // blank alpha-0 hosted view during cold launch, icon centred 62x62.
+  ui.launchCover = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
+  ui.launchCover.setBackgroundColor_(color("systemBackgroundColor"));
+  ui.launchCover.setClipsToBounds_(true);
+  ui.launchCover.layer().setCornerRadius_(radius);
+  ui.launchCover.setUserInteractionEnabled_(false);
+  ui.launchIcon = cls("UIImageView").alloc().initWithFrame_([119, 169, 62, 62]);
+  ui.launchIcon.setContentMode_(1);       // aspect fit, native launch image
+  ui.launchIcon.setClipsToBounds_(true);
+  ui.launchIcon.layer().setCornerRadius_(13.64); // native icon clip 62 * 0.22
+  ui.launchIcon.setUserInteractionEnabled_(false);
+  ui.launchCover.addSubview_(ui.launchIcon);
+  ui.launchCover.setHidden_(true);
+  ui.pane.addSubview_(ui.launchCover);
 
   // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
@@ -896,6 +951,7 @@ function layout() {
   const [x, frameY, w, h] = frame, [sw] = screenSize();
   const y = frameY - geo0.lift;  // pane lifts so chat box flush kbTop; frame stays saved
   ui.pane.setFrame_([x, y, w, h]);
+  layoutLaunchCover();
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
     ui.areaTop.setFrame_([x + (w - aw) / 2, y, aw, ah]);
@@ -1093,6 +1149,8 @@ function openPane(bid) {
     if (typeof setPref === "function") setPref("recents", recents.slice(0, 8).join(","));
   });
   layout();
+  applyNativeShadow();
+  showLaunchIcon(bid);                 // cold/warm: icon until first frame
   ui.pane.setHidden_(false);
   setChromeVisible(true);
   animatePaneIn();
@@ -1133,6 +1191,7 @@ function closePane() {
   // Clear openBid BEFORE teardown: hooks firing during unhost must not
   // see stale state fighting the next hosted app.
   openBid = null; resetKeyboardState();
+  hideLaunchIcon();
   if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }  // hide BEFORE unhost: presenter teardown must not flash content
   inTurn(unhost);
   log("FlankPane: closed");
