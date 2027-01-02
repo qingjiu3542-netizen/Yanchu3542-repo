@@ -1,8 +1,8 @@
 // FlankPane for jinsb (source tweak, v0.9.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
-// (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 pane viewport over a full-screen canvas
-// (PullOver system-takeover, below); the scene is never resized;
+// (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane on the native fixed canvas
+// (short edge preserved, display reference derived, below);
 // window geometry remembered per bundle; minimize = close (native .30s shrink/fade
 // animation, then unhost), sidebar reopens it. No true-background minimize: writing
 // backgrounded/occluded scene state rebooted the phone on device (v0.6.2-v0.6.4).
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -111,9 +111,8 @@ function appName(bid) {
 
 // ---- geometry memory (RememberWindowGeometry, per bundle) ----
 function aspectRatio() {              // Perez's pane: strict 9:16 viewport.
-  return 16 / 9;                      // The CANVAS stays full-screen (PullOver
-}                                     // takeover); only the visible window is
-                                      // 9:16, bottom-aligned crop (layout()).
+  return 16 / 9;                      // strict 9:16 pane + native fixed canvas
+}
 // Width is authoritative: height is always w * ratio, never truncated, so the
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
 function frameForWidth(x, y, w) {
@@ -140,12 +139,12 @@ function saveFrame() {
 }
 function defaultFrame() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  const pct = Math.min(98, Math.max(40, Number(pref("width")) || 88)) / 100;
-  // Width setting (% of screen width), right-flush like PullOver
-  // (MARGIN=50 ~= 88% on a 402pt screen), vertically centred; height is
-  // exactly w*16/9 (9:16), the full-screen canvas crops at the top.
-  const w = sw * pct, h = w * ratio;
-  return frameForWidth(sw - w, (sh - h) / 2, w);
+  const pct = Math.min(98, Math.max(40, Number(pref("width")) || 92)) / 100;
+  // Width setting is a cap: the height budget caps it too, ratio stays exact.
+  const w = Math.min(sw * pct, sh * 0.86 / ratio);
+  const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
+  f[1] = Math.round(Math.min(sh * 0.16, sh - f[3]));
+  return f;
 }
 
 // ---- scene, hosting, keyboard (PullOver-proved routes) ----
@@ -175,39 +174,122 @@ function sceneOf(bid) {
 }
 // null while the app has no process yet. Locking the keyboard to nothing ends SpringBoard.
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
-// Keyboard: PullOver Pro system takeover, transplanted (Perez: implement
-// mine from his). PullOver never resizes the scene: setForeground writes
-// fg/occluded only, the app stays on the FULL-SCREEN canvas (W x H), the
-// presentation view is scaled by paneW/W into the 9:16 pane viewport, and
-// the keyboard window's layer gets the SAME scale (plus the pane offset)
-// as never-ending animations. The app therefore receives the ordinary
-// full-screen keyboard frame and lifts its own input by keyH; displayed
-// lift keyH*scale exactly equals displayed keyboard height keyH*scale,
-// bottom-flush with the pane. Zero shift, no avoidance code of ours.
-// Every resized-canvas variant was falsified on device (v0.9.2-v1.0.1:
-// 414/402 canvas, displayConfiguration override, resident, kf=k -- iOS 27
-// keyboard does not dock to a derived canvas, input bar stayed covered).
-// Perez: 9:16 pane, PullOver takeover. The scaled full-screen canvas is
-// taller than the 9:16 pane (screen ratio > 16/9), so layout() bottom-
-// aligns it and the pane clips the top: input bar / keyboard stay visible
-// exactly as PullOver, the app's top (status/nav area) is cropped away.
-// Touch coordinates are unaffected: the presentation view itself carries
-// the offset, UIKit hit-testing follows the view geometry.
-// Generalisation vs PullOver's fixed pane: FlankPane's pane moves/resizes,
-// so fitKeyboard also writes translation.y (PullOver's centred pane needs
-// ty=0) and layout() refits while the keyboard is up; scale/tx/ty align
-// the scaled keyboard window's left/bottom exactly to the pane's.
+// Keyboard, native source (FPHost/FPSceneAdapter/FPPresentation):
+// FPFixedCanvas preserves the native short edge, long edge = short*16/9
+// floored in system-host mode (device 402x714, never forced 414);
+// scene frame = canvas at origin (0,0); displayConfiguration derived
+// from UIScreen.mainScreen copyWithOverrideBounds(canvas), original
+// restored on handback; presenter prepared before the settings
+// transaction, activated after; FPLayoutHost bounds=canvas, centre,
+// uniform scale; FPSceneSetKeyboardDock only stores the host
+// preference (system owns keyboard geometry); setKeyboardVisible: is
+// a bool state machine (same state returns, will picks geometry, did
+// only acknowledges, didHide ignored while visible) animating the
+// viewport once with the keyboard duration/curve; NO input-avoidance
+// shift in native (inputAvoidanceDisabled) -- the system docks the
+// keyboard to the derived canvas and the app lifts its own input.
+// JS deviation forced by iOS 27 (device logs v0.9.2-v1.2.0): the
+// derivation is written (pump and resident) but the keyboard system
+// does not dock to it, and PullOver's takeover needs a full-screen
+// canvas, which crops the 9:16 pane's top (v1.2.0, rejected). So keep
+// every native item above and add only the exact reference
+// compensation in keyboardGeometry(): constant while up, fp.shift
+// synced to the keyboard slide, frozen across layout switches.
 function canvasGeometry() {
-  const [sw, sh] = screenSize();
-  return { sw, sh, canvasW: sw, canvasH: sh, sceneW: sw, sceneX: 0, sceneY: 0 };
+  const [sw, sh] = screenSize(), ratio = aspectRatio();
+  // Native FPFixedCanvas (FPPresentation.h): preserve the NATIVE short
+  // edge, relayout the long edge; FPUnified414Allowed only permits the
+  // 414x736 canvas when the display short edge is >=414. JS forced 414
+  // on Perez's 402-wide iPhone: canvas/display bounds wider than the
+  // physical keyboard (402), so the system never docked the keyboard
+  // to the derived reference (v0.9.2-v0.9.9 logs, resident included).
+  // Source-faithful on this device: canvas 402x714, bounds = canvas,
+  // keyboard width == canvas width. Long edge floored (native system
+  // host: target.size.height = floor(height)).
+  const shortEdge = Math.min(sw, sh);
+  const canvasW = ratio >= 1 ? shortEdge : Math.floor(shortEdge / ratio);
+  const canvasH = ratio >= 1 ? Math.floor(shortEdge * ratio) : shortEdge;
+  // Native frame origin is (0,0) (FPNativeFrame, FP388FixedTarget x/y==0):
+  // the derived display bounds and the scene frame share one coordinate
+  // reference, which is what lets the system dock the keyboard to the
+  // canvas bottom. Bottom-aligning (sceneY=sh-canvasH, <=v0.9.3) offset
+  // that reference and the app never lifted its input (Douyin covered).
+  // v0.6.2: scene frame width == canvas width (414), origin x = 0, exactly
+  // as before the v0.5.9 width clamp. Clamping frame width to the screen
+  // (402) while bounds stayed 414 shifted content left with a black bar on
+  // the right (Perez photo). Frame [0,138,414,736] on device was fine.
+  const sceneW = canvasW;
+  return { sw, sh, canvasW, canvasH, sceneW,
+           sceneX: 0,
+           sceneY: 0 };
 }
 function keyboardGeometry() {
   const c = canvasGeometry();
-  const k = frame ? frame[2] / c.sw : 1;   // PullOver scale = travel/W
-  return { ...c, keyH: keyFrameH, k, kf: k, shift: 0, overlap: keyFrameH,
-           sceneFrame: [0, 0, c.sw, c.sh] };
+  const k = frame ? frame[2] / c.canvasW : 1;
+  const kf = k;  // native/PullOver: keyboard layer SAME scale as host view
+  const overlap = Math.min(keyFrameH,
+    Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
+  // v1.0.0 device log falsified system takeover even source-faithful:
+  // resident + canvas 402x714 + kf=k + shift 0, overlap 148-231, input
+  // bar still covered. iOS 27 does not dock keyboard to derived canvas:
+  // the app still aligns its input to the FULL-SCREEN keyboard top
+  // (sh-keyH) inside the shorter canvas, so displayed input sits
+  // (sh-canvasH)*k below the fitted keyboard top, for ANY keyH.
+  // Exact reference compensation is therefore that constant (device:
+  // (874-714)*k; v1.0.1's guessed 72*k clearance was ~half of it and
+  // stayed covered). Constant while up => layout switches cannot
+  // bounce; fp.shift syncs it with the keyboard slide. Hosted view
+  // moves up inside the pane, keyboard covers the bottom gap; pane
+  // itself and normal (keyboard-down) layout are uncropped 9:16.
+  const shift = keyFrameH ? Math.max(0, c.sh - c.canvasH) * k : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
+           sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
+// Native referenceOriginal/referenceWritten: save the scene's original
+// displayConfiguration, write copyWithOverrideBounds(canvas) while
+// hosted, restore the original when handing the scene back.
+let origDisplay = null, displayOverrideLogged = false;
+function applyDisplayOverride(copy, current) {
+  if (!has(copy, "setDisplayConfiguration:") || typeof copy.call !== "function") return;
+  const original = quiet(() => current.displayConfiguration());
+  // Native derives from UIScreen.mainScreen (systemHostMode), not from
+  // the scene's own (possibly already-derived) configuration.
+  const main = quiet(() => cls("UIScreen").mainScreen());
+  const source = (main && has(main, "displayConfiguration") &&
+                  quiet(() => main.displayConfiguration())) || original;
+  if (!source || !has(source, "copyWithOverrideBounds:") || typeof source.call !== "function") return;
+  if (!origDisplay) origDisplay = original || source;
+  const c = canvasGeometry();
+  const repl = quiet(() => source.call("copyWithOverrideBounds:", [0, 0, c.canvasW, c.canvasH]));
+  if (!repl) return;
+  copy.call("setDisplayConfiguration:", repl);
+  if (!displayOverrideLogged) { displayOverrideLogged = true;
+    log("FlankPane: display override bounds", c.canvasW + "x" + c.canvasH,
+        "(mainScreen-derived, native keyboard reference)"); }
+}
+function restoreDisplay(copy) {
+  if (!origDisplay || !has(copy, "setDisplayConfiguration:")) return;
+  copy.call("setDisplayConfiguration:", origDisplay);
+  origDisplay = null; displayOverrideLogged = false;
+  log("FlankPane: display configuration restored");
+}
+// Native owned-scene check (FPHostBackground/FPDemand399): foreground
+// alone is not running -- backgrounded or any deactivationReasons bit
+// (switcher/app-switch sets these) pauses the hosted app even with
+// fg=true and the right frame. Read all four, guarded.
+function displayBoundsOk(settings) {
+  // Native FPUnified414Owned: ownership requires the written reference
+  // (display bounds == canvas), not just fg/frame. If the system restores
+  // the full-screen displayConfiguration, keyboard docking is lost even
+  // though fg/frame look ours -- treat as drift and rewrite.
+  const dc = has(settings, "displayConfiguration")
+    ? quiet(() => settings.displayConfiguration()) : null;
+  const b = dc && has(dc, "bounds") ? quiet(() => dc.bounds()) : null;
+  if (!Array.isArray(b)) return true; // unreadable: don't fight the system
+  const c = canvasGeometry();
+  return Math.round(b[2]) === c.canvasW && Math.round(b[3]) === c.canvasH;
+}
 function settingsState(settings) {
   const reasons = has(settings, "deactivationReasons")
     ? Number(quiet(() => settings.deactivationReasons())) : 0;
@@ -222,20 +304,22 @@ function settingsState(settings) {
 function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
+    const [sw, sh] = screenSize();
+    const target = value ? sceneTargetFrame() : [0, 0, sw, sh];
     const st = settingsState(current);
-    // PullOver: fg (+occluded=false when bringing forward) ONLY. Never
-    // write frame/displayConfiguration -- resizing the scene is exactly
-    // what loses system keyboard takeover. bg/deactivationReasons are
-    // also cleared while hosted (FlankPane anti-disturbance: switcher
-    // pauses via those bits, PullOver instead closes on switcher); that
-    // does not touch geometry. Handback is fg=false only, like PullOver.
-    if (value
-        ? st.fg === true && !st.bg && !st.occluded && !st.reasons
-        : st.fg === false) return;
+    const curFg = st.fg, curFrame = st.frame, curOccluded = st.occluded;
+    const frameOk = !curFrame || target.every((n, i) => Math.round(curFrame[i]) === n);
+    // Handback (value=false) only needs fg/frame; hosted needs the full
+    // native running state, else switcher-paused scenes look "ours".
+    if (frameOk && (value
+        ? curFg === true && !st.bg && !curOccluded && !st.reasons &&
+          displayBoundsOk(current)
+        : curFg === false)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
-      log("FlankPane: scene settings drifted (fg", st.fg, "bg", st.bg,
-          "reasons", st.reasons, "occluded", st.occluded,
-          ") -> fg true (frame/display untouched, PullOver canvas)");
+      log("FlankPane: scene settings drifted (fg", curFg, "bg", st.bg,
+          "reasons", st.reasons, "frame",
+          curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
+          "occluded", curOccluded, ") -> fg true frame " + target.join(","));
     const settings = current.mutableCopy();
     settings.setForeground_(!!value);
     if (value) {
@@ -243,6 +327,11 @@ function setForeground(scene, value, quietLog) {
       if (has(settings, "setOccluded:")) settings.setOccluded_(false);
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     }
+    // Handing back (value=false): only fg=false + full-screen frame.
+    // Never write backgrounded/occluded state ourselves -- the v0.6.2
+    // true-background minimize did that and the phone rebooted (Perez).
+    if (has(settings, "setFrame:")) settings.setFrame_(target);
+    if (value) applyDisplayOverride(settings, current); else restoreDisplay(settings);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
@@ -386,7 +475,7 @@ function host(bid, scene) {
     .call("createPresenterWithIdentifier:", "com.yanchu.flankpane." + ++made));
   log("FlankPane: host step presenter", presenter ? "created (prepared)" : "none");
   if (!presenter) return false;
-  if (forward) { log("FlankPane: host step setForeground (full-screen canvas, frame untouched)"); setForeground(scene, true); log("FlankPane: host step foreground done"); }
+  if (forward) { log("FlankPane: host step setForeground", sceneTargetFrame().join(",")); setForeground(scene, true); log("FlankPane: host step foreground done"); }
   hosted = { bid, scene, presenter, forward, view: null, keyboard: null };
   if (!safe("presenter activate", () => { presenter.activate(); return true; })) {
     unhost(); return false;
@@ -701,7 +790,7 @@ function layout() {
     const cw = w, ch = h, geo = keyboardGeometry(), k = geo.k;
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, geo.canvasW, geo.canvasH]);
-    // Full-screen canvas scaled into pane: app lifts its own input (above).
+    // Fixed canvas + minimal shift: app lifts input, shift balances (above).
     if (geo.keyH !== lastAvoid) { lastAvoid = geo.keyH;
       if (geo.keyH) log("FlankPane: keyboard avoid", MODE, hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
           "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
@@ -710,18 +799,10 @@ function layout() {
           "canvas", geo.canvasW + "x" + geo.canvasH,
           "scene frame", geo.sceneFrame.join(","),
           keyEstimated ? "(estimated height)" : ""); }
-    // 9:16 viewport, bottom-aligned crop: scaled canvas height
-    // canvasH*k exceeds pane height; centre the view so its bottom is
-    // flush with the pane bottom (input bar visible, top cropped by
-    // pane clipsToBounds). Zero shift: keyboard events never move this.
-    const dispH = geo.canvasH * k, cropTop = Math.max(0, dispH - ch);
-    hosted.view.setCenter_([cw / 2, ch - dispH / 2]); appliedShift = 0;
-    hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // PullOver paneW/W scale
-    log("FlankPane: 9:16 viewport", Math.round(cw) + "x" + Math.round(ch),
-        "canvas", geo.canvasW + "x" + geo.canvasH, "scale", k.toFixed(3),
-        "bottom-aligned cropTop", Math.round(cropTop));
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]); appliedShift = geo.shift;
+    hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
-  // Movable pane (PullOver's is fixed): keyboard left/bottom must follow
+  // Movable pane: keyboard left/bottom must follow
   // the pane while it is up. Constant fit, sig-guarded, no animation.
   if (hosted && lastKeyUp === true) fitKeyboard();
   raiseAreas();
@@ -1108,13 +1189,15 @@ function isHostedScene(self) {
 function interceptSettings(self, settings) {
   if (!hosted || !frame || updatingSettings || !settings) return null;
   if (!isHostedScene(self)) return null;
+  const target = sceneTargetFrame();
   const st = settingsState(settings);
   const curFg = st.fg, curFrame = st.frame, curOccluded = st.occluded;
-  // fg alone is not ours: switcher/app-switch pauses via
-  // backgrounded/deactivationReasons. Frame/display are NEVER rewritten
-  // (PullOver canvas: scene stays full-screen, system owns geometry).
-  if (curFg === true && !curOccluded && !st.bg && !st.reasons)
-    return null; // ours, running state, geometry untouched
+  const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
+  // fg+frame alone is not ours: switcher/app-switch pauses via
+  // backgrounded/deactivationReasons while keeping fg and frame.
+  if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons &&
+      displayBoundsOk(settings))
+    return null; // ours, native running state + written reference
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
   // Any failure while mutating the copy: drop it, orig runs with the
@@ -1125,13 +1208,15 @@ function interceptSettings(self, settings) {
     if (has(copy, "setBackgrounded:")) copy.setBackgrounded_(false);
     if (has(copy, "setOccluded:")) copy.setOccluded_(false);
     if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
+    if (has(copy, "setFrame:")) copy.setFrame_(target);
+    applyDisplayOverride(copy, settings);
   } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
         "bg", st.bg, "reasons", st.reasons,
         "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
-        "-> fg true, frame/display untouched");
+        "-> fg true frame " + target.join(","));
   return copy;
 }
 // Both updateSettings variants: app-switch/switcher transitions use the
@@ -1596,10 +1681,31 @@ function parseFrame(v) {
   return null;
 }
 function applyKeyboardShift() {
-  // PullOver takeover: there is no shift to apply. The app lifts its own
-  // input; our only job is the constant keyboard-layer fit. Kept as a
-  // no-op so keyboard events can never move the pane (no bounce, ever).
-  appliedShift = 0;
+  if (!hosted || !hosted.view || !frame) return;
+  const geo = keyboardGeometry(), delta = appliedShift - geo.shift;
+  // Native setKeyboardVisible: same visible state returns before any
+  // geometry, so repeat/layout-switch events never restart the shift.
+  if (Math.abs(delta) < 0.01) return;
+  appliedShift = geo.shift;
+  quiet(() => hosted.view.setCenter_([frame[2] / 2, frame[3] / 2 - geo.shift]));
+  // Sync with the keyboard slide (Perez): native animates the whole
+  // viewport layout with the keyboard duration/curve. Model centre is
+  // already at the target; a layer-only presentation offset on the pane
+  // travels delta -> 0 over the same duration/curve, so the chat box and
+  // keyboard move together instead of the shift jumping first. Same
+  // layer-only CABasicAnimation mechanism as the 0.7.9 pane motion --
+  // no beginAnimations/CASpring, layout() is never wrapped.
+  if (ui && ui.pane && Math.abs(delta) >= 0.5) {
+    const dur = lastKeyTiming.duration > 0.05 && lastKeyTiming.duration <= 1
+      ? lastKeyTiming.duration : 0.25;
+    const token = ++shiftAnimToken;
+    layerAnim(ui.pane, "fp.shift", "transform.translation.y", delta, 0,
+              dur, lastKeyTiming.curve);
+    after(dur + 0.05, () => { if (token === shiftAnimToken && ui)
+      clearLayerAnims(ui.pane, ["fp.shift"]); });
+    log("FlankPane: keyboard shift sync", Math.round(delta), "-> 0 over",
+        dur.toFixed(2) + "s curve", lastKeyTiming.curve);
+  }
 }
 function logAvoid() {
   const geo = keyboardGeometry();
@@ -1742,16 +1848,24 @@ hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, 
 // The keyboard window may not exist when the lock is taken; fit it as it presents.
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
-       orig();
        try {
-         if (!hosted) return;
-         // PullOver: here SpringBoard has not noted the new window as the
-         // keyboard's yet, only its presenter knows it. Fit that window
-         // at the pane scale; the system/app do the avoidance themselves.
-         log("FlankPane: keyboard scene presented -> fit (system takeover)");
-         fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
-           ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null);
+         if (hosted && lastKeyUp !== true) {
+           // Native hears UIKeyboardWillShow for EVERY app; JS pump cannot
+           // observe notifications, and switcher/arbiter only report some
+           // apps (device logs: WeChat yes, others never) -- those apps got
+           // no avoidance at all. The keyboard scene presenting is the one
+           // signal every app produces: enter the up state with an
+           // estimated height (shift error <1pt); a later real frame
+           // corrects it once. Already up: native same-state, fit only.
+           log("FlankPane: keyboard present without switcher up -> avoid (estimated)");
+           keyboardAt("present", true, null);
+         } else if (hosted)
+           fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
+             ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
+             { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
+               up: keyTop !== null, keyH: keyFrameH });
        } catch (e) { log("FlankPane keyboard present:", String(e)); }
+       orig();
      });
 
 // ---- long-press an icon -> 用浮窗打开 ----
@@ -1835,4 +1949,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard PullOver system takeover: 9:16 viewport, full-screen canvas, bottom-aligned crop, same scale, zero shift" + ")");
+    "keyboard native canvas + display derivation, exact reference-compensation shift, sync, layout-switch frozen" + ")");
