@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.5";
+const VERSION = "0.9.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -216,9 +216,14 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // (systemHostMode) derives it from UIScreen.mainScreen
 // (mainScreenDisplayCopyWithOverrideBounds). v0.9.4 matches native
 // exactly: frame [0,0,414,736], mainScreen-derived override bounds =
-// canvas, no input-bar clearance -- shift is only the kf-k scale
-// difference, travelling with the keyboard via fp.shift sync, frozen
-// across layout switches. Scene frame never changes for
+// canvas. Device log (v0.9.4, Perez: keyboard not taken over) shows
+// the derivation IS written (mainScreen-derived, frame 0,0,414,736)
+// yet shift was only 7-9 and the input bar stayed covered: iOS 27
+// pump does not dock the keyboard to the derived canvas. So keep the
+// derivation (native reference, harmless) and restore the v0.9.3
+// fallback avoidance: shift = keyH*(kf-k) + 64*k input-bar clearance
+// (~56pt on device), travelling via fp.shift sync, frozen across
+// layout switches, zero on down. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -246,7 +251,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH ? keyFrameH * (kf - k) : 0; // scale diff only; system docks to derived canvas
+  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // v0.9.3 fallback clearance; derivation retained, system did not take over (v0.9.4 log)
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
