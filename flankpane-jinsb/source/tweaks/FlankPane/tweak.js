@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.9) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.0) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,12 +24,12 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.9";
+const VERSION = "0.5.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
 let enabled = true;
-let ui = null;                        // { window, scene, target, trigger, sidebar, pane, edges, corners }
+let ui = null;                        // { window, scene, target, trigger, sidebar, pane, areaTop, areaBottom }
 let sidebarBids = [], sidebarShown = false, sidebarToken = 0;
 let hosted = null;                    // { bid, scene, presenter, view, forward, keyboard }
 let openBid = null, minimizedBid = null, frontApp = null;
@@ -41,7 +41,7 @@ let updatingSettings = false;          // our own updateSettings, not the system
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
-let keyFrameH = 0, keyEstimated = false, lastShift = -1;  // keyboard height (screen pt), 0 = down
+let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -138,26 +138,30 @@ function sceneOf(bid) {
 }
 // null while the app has no process yet. Locking the keyboard to nothing ends SpringBoard.
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
-// Keyboard avoidance, native FlankPane principle: in the native tweak the
-// app lives on a fixed logical canvas (414x736), the system owns keyboard
+// Keyboard avoidance, rebuilt from the native mechanism. Native: the app
+// lives on a fixed logical canvas (414x736), the system owns keyboard
 // geometry inside that canvas (FPSceneSetKeyboardDock only stores the host
-// preference), and the app itself lifts only its input bar / scroll content
-// -- the navigation bar never moves (FPHost setKeyboardVisible: only
-// relayouts the viewport). So here we must NOT shift the whole hosted view
-// up: that tops the nav bar out of the pane. Instead extend the scene
-// height by the full keyboard height (extra = keyH scene points, scene
-// width = screen width) so the app sees the whole keyboard overlap and
-// does its own input avoidance, and keep the view top-aligned with the
-// pane top in layout(): nav bar stays put, the fitted keyboard covers the
-// pane's bottom strip, and the app lifts its input above it. shift is
-// always 0; it stays in the log for on-device calibration.
+// preference), setKeyboardVisible: only relayouts the viewport once per
+// state change, and the app itself lifts only its input bar. JS canvas:
+// scene width = screen width, scene height = base (pane ratio), displayed
+// at scale k = paneW/sw. The app receives the full-screen keyboard frame
+// (top = sh-keyH) and lifts its input by the overlap with the canvas,
+// overlap = max(0, base-(sh-keyH)) scene points = overlap*k on screen.
+// The fitted keyboard is keyH*k tall on screen, so the shortfall the app
+// cannot know about is shift = keyH*k - overlap*k; moving the hosted view
+// up by exactly that puts the input flush above the fitted keyboard while
+// the nav bar moves only by the shortfall (not the whole keyboard). The
+// scene frame never changes for the keyboard (no extension, no relayout
+// flash); repeated up/down events are dropped by the state check in
+// keyboardAt, mirroring native duplicate will/did handling.
 function keyboardGeometry() {
   const [sw, sh] = screenSize();
-  if (!frame) return { keyH: 0, k: 1, shift: 0, extra: 0, base: sh, sceneH: sh };
+  if (!frame) return { keyH: 0, k: 1, shift: 0, base: sh, sceneH: sh };
   const base = Math.round(sw * frame[3] / frame[2]);
   const k = frame[2] / sw;
-  const extra = Math.round(keyFrameH);
-  return { keyH: keyFrameH, k, shift: 0, extra, base, sceneH: base + extra };
+  const overlap = Math.min(keyFrameH, Math.max(0, base - (sh - keyFrameH)));
+  const shift = Math.max(0, Math.round((keyFrameH - overlap) * k));
+  return { keyH: keyFrameH, k, shift, base, sceneH: base };
 }
 function sceneTargetH() { return keyboardGeometry().sceneH; }
 function setForeground(scene, value, quietLog) {
@@ -427,38 +431,25 @@ function build() {
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
 
-  // No bar/buttons on the pane (native): ops are the four-edge gestures
-  // below; tap top/left returns to fullscreen (= closes the pane).
-
-  // Native four-edge areas (FPHost viewDidLoad + FPHostGestureAreas359):
-  // invisible 16pt bands centred on each border -- tap top/left = return to
-  // fullscreen, tap bottom/right = minimize; long-press (.35s) any edge drags
-  // the window; 36pt corner arcs long-press to resize (centre-anchored, like
-  // native windowScale), tap a bottom corner = side-hang (JS: minimize);
-  // 80x18 bottom-centre area pans to drag, tap minimizes (style-1 default).
-  // They live on the window (pane clips its bounds), laid out in layout().
-  ui.edges = {}; ui.corners = [];
-  ["top", "left", "bottom", "right"].forEach(side => {
-    const e = cls("UIView").alloc().initWithFrame_([0, 0, 10, 10]);
-    e.setBackgroundColor_(color("clearColor")); e.setHidden_(true);
-    win.addSubview_(e); ui.edges[side] = e;
-    gesture("UITapGestureRecognizer", "fp-edge-" + side, e);
-    const hold = gesture("UILongPressGestureRecognizer", "fp-edge-" + side + "-hold", e);
-    quiet(() => hold.call("setMinimumPressDuration:", 0.35));
-  });
-  for (let i = 0; i < 4; i++) {
-    const c = cls("UIView").alloc().initWithFrame_([0, 0, 36, 36]);
-    c.setBackgroundColor_(color("clearColor")); c.setHidden_(true);
-    win.addSubview_(c); ui.corners.push(c);
-    const hold = gesture("UILongPressGestureRecognizer", "fp-corner-" + i + "-hold", c);
-    quiet(() => hold.call("setMinimumPressDuration:", 0.35));
-    if (i >= 2) gesture("UITapGestureRecognizer", "fp-corner-" + i, c);
-  }
+  // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
+  // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
+  // Tap top = minimize (fvTopAction default 0), tap bottom = return to
+  // fullscreen (fvBottomAction default 1); pan on either drags the window.
+  // DebugWindowGestureAreas paints top purple / bottom orange 0.32 with a
+  // 1pt border; normally near-clear black 0.012 -- NOT clearColor, because
+  // the pass-through window lets touches fall through fully transparent
+  // views (native FPEnableTransparentLayerHitTesting / 0.012 card), which
+  // is why gestures died when debug was off. Debug only changes paint.
+  ui.areaTop = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
   ui.areaBottom = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
-  ui.areaBottom.setBackgroundColor_(color("clearColor")); ui.areaBottom.setHidden_(true);
-  win.addSubview_(ui.areaBottom);
+  [ui.areaTop, ui.areaBottom].forEach(a => { a.setHidden_(true); win.addSubview_(a); });
+  gesture("UITapGestureRecognizer", "fp-area-top", ui.areaTop);
   gesture("UITapGestureRecognizer", "fp-area-bottom", ui.areaBottom);
+  gesture("UIPanGestureRecognizer", "fp-area-move", ui.areaTop);
   gesture("UIPanGestureRecognizer", "fp-area-move", ui.areaBottom);
+  gesture("UIPinchGestureRecognizer", "fp-area-pinch", ui.areaTop);
+  gesture("UIPinchGestureRecognizer", "fp-area-pinch", ui.areaBottom);
+  paintAreas();
 
   ui.backdrop = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
   ui.backdrop.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.10));
@@ -486,10 +477,8 @@ function build() {
   return true;
 }
 function setChromeVisible(v) {
-  if (!ui || !ui.edges) return;
-  Object.keys(ui.edges).forEach(k => ui.edges[k].setHidden_(!v));
-  ui.corners.forEach(c => c.setHidden_(!v));
-  ui.areaBottom.setHidden_(!v);
+  if (!ui || !ui.areaTop) return;
+  ui.areaTop.setHidden_(!v); ui.areaBottom.setHidden_(!v);
 }
 function paintTrigger() {
   if (!ui || !ui.trigger) return;
@@ -499,17 +488,21 @@ function paintTrigger() {
   quiet(() => ui.trigger.layer().setBorderWidth_(debug ? 1 : 0));
   quiet(() => ui.trigger.layer().call("setBorderColor:", color("systemBlueColor").CGColor()));
 }
-// Native EdgeDebug ("四边区域调试", separate from DebugTriggerArea): top/left
-// bands systemGreen 0.20, bottom/right systemRed 0.20, corners systemOrange
-// 0.20 (FPHost.m edgePreview/corner paint); clear when off, gestures either way.
-function paintEdges() {
-  if (!ui || !ui.edges) return;
-  const debug = pref("edgeDebug") === true;
-  const paint = (view, name) => view.setBackgroundColor_(debug
-    ? color(name).colorWithAlphaComponent_(0.20) : color("clearColor"));
-  paint(ui.edges.top, "systemGreenColor"); paint(ui.edges.left, "systemGreenColor");
-  paint(ui.edges.bottom, "systemRedColor"); paint(ui.edges.right, "systemRedColor");
-  ui.corners.forEach(c => paint(c, "systemOrangeColor"));
+// Native DebugWindowGestureAreas: top systemPurple / bottom systemOrange
+// 0.32 + 1pt border; off = black 0.012 (hit-testable, invisible). The
+// switch only changes paint, never hidden/interaction.
+function paintAreas() {
+  if (!ui || !ui.areaTop) return;
+  const debug = pref("debugWindowGestureAreas") === true;
+  const paint = (view, name) => {
+    view.setBackgroundColor_(debug
+      ? color(name).colorWithAlphaComponent_(0.32)
+      : color("blackColor").colorWithAlphaComponent_(0.012));
+    quiet(() => view.layer().setBorderWidth_(debug ? 1 : 0));
+    if (debug) quiet(() => view.layer().call("setBorderColor:", color(name).CGColor()));
+  };
+  paint(ui.areaTop, "systemPurpleColor");
+  paint(ui.areaBottom, "systemOrangeColor");
 }
 function layoutTrigger() {
   if (!ui) return;
@@ -520,36 +513,28 @@ function layoutTrigger() {
     ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
   ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
   ui.trigger.setHidden_(pref("trigger") === false);
-  paintTrigger(); paintEdges();
+  paintTrigger(); paintAreas();
 }
 function layout() {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
-  if (ui.edges) {                     // bands centred on each border; native
-    // EdgeThickness pref ("四边厚度", default 16, range 2-60)
-    const t = Math.min(60, Math.max(2, Number(pref("edgeThickness")) || 16));
-    ui.edges.top.setFrame_([x, y - t / 2, w, t]);
-    ui.edges.bottom.setFrame_([x, y + h - t / 2, w, t]);
-    ui.edges.left.setFrame_([x - t / 2, y, t, h]);
-    ui.edges.right.setFrame_([x + w - t / 2, y, t, h]);
-    const cs = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
-    ui.corners.forEach((c, i) => c.setFrame_([cs[i][0] - 18, cs[i][1] - 18, 36, 36]));
-    ui.areaBottom.setFrame_([x + (w - 80) / 2, y + h - 18, 80, 18]);
+  if (ui.areaTop) {                    // native 80x18, centred top/bottom
+    const aw = Math.min(80, w), ah = Math.min(18, h / 2);
+    ui.areaTop.setFrame_([x + (w - aw) / 2, y, aw, ah]);
+    ui.areaBottom.setFrame_([x + (w - aw) / 2, y + h - ah, aw, ah]);
   }
   if (hosted && hosted.view) {
     const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, sw, geo.sceneH]);
-    // Extended scene (see keyboardGeometry): displayed view height is
-    // sceneH*k, top-aligned with the pane top (centre sceneH*k/2) so the
-    // nav bar stays put and only the app's input avoids the keyboard.
-    // layout() owns this, so reassert/resize/drag never fight it.
-    if (geo.extra !== lastShift) { lastShift = geo.extra;
-      log("FlankPane: keyboard shift", geo.shift, "keyH", Math.round(geo.keyH),
-          "scale", geo.k.toFixed(3), "sceneH", geo.base, "->", geo.sceneH,
-          keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, geo.sceneH * k / 2]);
+    // Scene frame is constant; only the shortfall shift (keyboardGeometry)
+    // moves the view, once per keyboard state change -- no flash.
+    if (geo.shift !== lastAvoid) { lastAvoid = geo.shift;
+      if (geo.keyH || geo.shift) log("FlankPane: keyboard avoid shift", geo.shift,
+          "keyH", Math.round(geo.keyH), "scale", geo.k.toFixed(3),
+          "sceneH", geo.sceneH, keyEstimated ? "(estimated height)" : ""); }
+    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
 }
@@ -782,21 +767,14 @@ function onPan(g, kind) {
     t = (loc && drag.start) ? [loc[0] - drag.start[0], loc[1] - drag.start[1]] : [0, 0];
   }
   if (!t) t = [0, 0];
-  if (kind === "fp-area-move" ||
-      (isHold && kind.indexOf("fp-edge-") === 0)) {
+  if (kind === "fp-area-move") {
     frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
              Math.min(Math.max(f[1] + t[1], 0), sh - 40), f[2], f[3]];
-  } else if (isHold && kind.indexOf("fp-corner-") === 0) {
-    // Native corner resize scales about the window centre (windowScale).
+  } else if (kind === "fp-area-pinch") {
+    // Pinch an up/down area: centre-anchored resize, aspect locked.
     const ratio = aspectRatio(), cx = f[0] + f[2] / 2, cy = f[1] + f[3] / 2;
-    const loc = quiet(() => g.locationInView_(ui.window));
-    let w = f[2];
-    if (loc && drag.start) {
-      const d0 = Math.max(1, Math.hypot(drag.start[0] - cx, drag.start[1] - cy));
-      const d1 = Math.hypot(loc[0] - cx, loc[1] - cy);
-      w = f[2] * d1 / d0;
-    }
-    w = Math.round(Math.min(Math.max(w, 160), sw, sh / ratio));
+    const scale = Number(quiet(() => g.scale())) || 1;
+    const w = Math.round(Math.min(Math.max(f[2] * scale, 160), sw, sh / ratio));
     frame = frameForWidth(cx - w / 2, cy - w * ratio / 2, w);
   } else {                            // fp-resize (kept): aspect, dominant axis
     const ratio = aspectRatio();
@@ -809,16 +787,14 @@ function onPan(g, kind) {
   if (state >= 3) {
     drag = null;
     saveFrame();
-    reassert(kind.indexOf("corner") > 0 || kind === "fp-resize" ? "resize-end" : "drag-end");
+    reassert(kind === "fp-area-pinch" || kind === "fp-resize" ? "resize-end" : "drag-end");
   }
 }
 function gestured(name, g) {
   if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
-  else if (name === "fp-edge-top" || name === "fp-edge-left") closePane();  // fullscreen
-  else if (name === "fp-edge-bottom" || name === "fp-edge-right" ||
-           name === "fp-area-bottom" || name === "fp-corner-2" ||
-           name === "fp-corner-3") minimizePane();                        // side-hang/min
+  else if (name === "fp-area-top") minimizePane();    // native fvTopAction 0
+  else if (name === "fp-area-bottom") closePane();    // native fvBottomAction 1: fullscreen
   else if (name.indexOf("fp-pick-") === 0) {
     const bid = sidebarBids[Number(name.slice(8))];
     hideSidebar();
@@ -963,10 +939,10 @@ function keyboardAt(source, up, rawFrame) {
     keyFrameH = keyH;   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
-    reassert("keyboard-up", true);   // writes extended sceneH + layout + fit
+    reassert("keyboard-up", true);   // layout shifts by the shortfall only
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    reassert("keyboard-down", true); // restores base sceneH + layout
+    reassert("keyboard-down", true); // layout shifts back
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
 }
@@ -1052,7 +1028,7 @@ onPrefs(() => {
   safe("trigger pref", () => {
     if (!build()) return;
     layoutTrigger();
-    if (openBid && !minimizedBid) layout();   // edge thickness applies live
+    if (openBid && !minimizedBid) layout();
     if (pref("trigger") === false) hideSidebar();
   });
 });

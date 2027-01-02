@@ -4,7 +4,7 @@
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "0.4.9",
+ "version": "0.5.0",
  "prefs": [
   {
    "key": "bundleId",
@@ -82,17 +82,8 @@
    "default": false
   },
   {
-   "key": "edgeThickness",
-   "title": "四边厚度",
-   "kind": "slider",
-   "default": 16,
-   "min": 2,
-   "max": 60,
-   "step": 1
-  },
-  {
-   "key": "edgeDebug",
-   "title": "四边区域调试",
+   "key": "debugWindowGestureAreas",
+   "title": "上下区域调试",
    "kind": "switch",
    "default": false
   },
