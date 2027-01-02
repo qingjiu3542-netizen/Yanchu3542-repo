@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,7 +22,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.6";
+const VERSION = "0.3.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -39,7 +39,7 @@ let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signa
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let pillOpen = false, pillToken = 0;   // pill buttons expanded + auto-collapse token
-let keyFrameH = 0;                     // keyboard height in screen points, 0 = down
+let keyFrameH = 0, keyEstimated = false, lastShift = -1;  // keyboard height (screen pt), 0 = down
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -474,6 +474,8 @@ function layout() {
     // the chat input ends up above the keyboard). layout() owns the shift,
     // so reassert/resize/drag never fight it.
     const shift = Math.min(keyFrameH * cw / sw, ch * 0.6);
+    if (Math.round(shift) !== lastShift) { lastShift = Math.round(shift);
+      log("FlankPane: keyboard shift", lastShift, keyEstimated ? "(estimated height)" : ""); }
     hosted.view.setCenter_([cw / 2, ch / 2 - shift]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
@@ -725,24 +727,61 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   orig();
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
 });
-// Keyboard up: fit it into the pane. Down: unfit once it has slid away.
+// Keyboard up/down from two sources (PullOver-proved): the arbiter is told about
+// every app's keyboard, the switcher gets a frame for some. v0.3.7 heard neither
+// on device (no log at all), so every event logs and frame parsing accepts the
+// shapes the pump may hand back (array, {x,y,width,height}, NSValue, origin/size).
+function parseFrame(v) {
+  if (!v) return null;
+  if (Array.isArray(v) && v.length >= 4) return v.map(Number);
+  if (typeof v.CGRectValue === "function" || has(v, "CGRectValue")) { const f = quiet(() => v.CGRectValue()); if (f) return parseFrame(f); }
+  if (typeof v === "object") {
+    if (v.width !== undefined) return [Number(v.x) || 0, Number(v.y) || 0, Number(v.width), Number(v.height)];
+    if (v.size) return [Number(v.origin && v.origin.x) || 0, Number(v.origin && v.origin.y) || 0,
+                        Number(v.size.width), Number(v.size.height)];
+  }
+  return null;
+}
+function keyboardAt(source, up, rawFrame) {
+  const f = parseFrame(rawFrame);
+  const [, sh] = screenSize();
+  log("FlankPane: keyboard", up ? "up" : "down", "from", source,
+      "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame));
+  if (!hosted || minimizedBid) return;
+  if (up) {
+    const real = f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
+    keyFrameH = real || Math.round(sh * 0.38);   // estimate until a real frame lands
+    keyEstimated = !real;
+    keyTop = f ? f[1] : sh - keyFrameH;
+    layout(); fitKeyboard();
+  } else {
+    keyFrameH = 0; keyEstimated = false; keyTop = null;
+    layout();
+    after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
+  }
+}
 hook("_UIKeyboardArbiterClientInputDestination",
      "_didHandleKeyboardClientChange:shouldConsiderSnapshottingKeyboard:isLocalEvent:",
      (self, orig, info) => {
        const handled = orig();
        try {
-         if (info && hosted) {
-           const f = info.keyboardPosition();
-           const up = !!info.keyboardOnScreen() && !info.isFloating() && f && f[3] > 100;
-           keyTop = up ? f[1] : null;
-           keyFrameH = up ? f[3] : 0;
-           layout();
-           if (up) fitKeyboard();
-           else after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
-         }
-       } catch (e) { log("FlankPane keyboard frame:", String(e)); }
+         if (!info) log("FlankPane: keyboard arbiter event with no info");
+         else keyboardAt("arbiter",
+           !!quiet(() => info.keyboardOnScreen()) && !quiet(() => info.isFloating()),
+           quiet(() => info.keyboardPosition()));
+       } catch (e) { log("FlankPane keyboard arbiter:", String(e)); }
        return handled;
      });
+hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, orig, note) => {
+  orig();
+  try {
+    const value = note && note.call("valueForKeyPath:", "userInfo.UIKeyboardFrameEndUserInfoKey");
+    const f = parseFrame(value);
+    if (f) { const [, sh] = screenSize();
+      keyboardAt("switcher", f[1] < sh - 100 && f[1] + f[3] >= sh - 1, f); }
+    else log("FlankPane: keyboard switcher event, unparsed frame", String(value));
+  } catch (e) { log("FlankPane keyboard switcher:", String(e)); }
+});
 // The keyboard window may not exist when the lock is taken; fit it as it presents.
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
