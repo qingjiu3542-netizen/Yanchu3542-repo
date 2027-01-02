@@ -1,9 +1,11 @@
-// FlankPane for jinsb (source tweak, v0.6.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.6.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
 // frame is resized to the pane ratio so the app relayouts instead of being stretched;
-// window geometry remembered per bundle; minimize parks the pane, sidebar restores it.
+// window geometry remembered per bundle; minimize = close (native .30s shrink/fade
+// animation, then unhost), sidebar reopens it. No true-background minimize: writing
+// backgrounded/occluded scene state rebooted the phone on device (v0.6.2-v0.6.4).
 //
 // Works the same in pump mode (old jinsb, script runs in the app) and resident mode,
 // using the routes PullOver Pro proved on jinsb 2.1.1:
@@ -24,7 +26,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.4";
+const VERSION = "0.6.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -32,7 +34,7 @@ let enabled = true;
 let ui = null;                        // { window, scene, target, trigger, sidebar, pane, areaTop, areaBottom }
 let sidebarBids = [], sidebarShown = false, sidebarToken = 0;
 let hosted = null;                    // { bid, scene, presenter, view, forward, keyboard }
-let openBid = null, minimizedBid = null, frontApp = null;
+let openBid = null, frontApp = null;
 let frame = null;                     // [x, y, w, h] of the pane
 let drag = null;                      // { kind, f } while a pan is in flight
 let openId = 0, made = 0, keyTop = null;
@@ -217,35 +219,14 @@ function setForeground(scene, value, quietLog) {
       if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(false);
       if (has(settings, "setOccluded:")) settings.setOccluded_(false);
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
-    } else {
-      // Handing the scene back to the system: a normal background app is
-      // fg=false, backgrounded=true, occluded=false, full-screen frame.
-      // Leaving occluded=true from minimize (v0.6.2) with a full frame is
-      // an inconsistent state -- respring suspect when opening another app.
-      if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(true);
-      if (has(settings, "setOccluded:")) settings.setOccluded_(false);
     }
+    // Handing back (value=false): only fg=false + full-screen frame.
+    // Never write backgrounded/occluded state ourselves -- the v0.6.2
+    // true-background minimize did that and the phone rebooted (Perez).
     if (has(settings, "setFrame:")) settings.setFrame_(target);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
-  });
-}
-// Minimize like the system (native FPSceneSetMinimizedAsync: foreground =
-// !minimized, backgrounded = minimized, canvas frame kept): the app truly
-// backgrounds, so audio/video stops instead of playing behind a hidden pane.
-// Presenter stays alive for sidebar restore; restore re-foregrounds.
-function backgroundScene(scene) {
-  safe("backgroundScene", () => {
-    const settings = scene.settings().mutableCopy();
-    settings.setForeground_(false);
-    if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(true);
-    if (has(settings, "setOccluded:")) settings.setOccluded_(true);
-    if (has(settings, "setFrame:")) settings.setFrame_(sceneTargetFrame());
-    updatingSettings = true;
-    try { scene.call("updateSettings:withTransitionContext:", settings, null); }
-    finally { updatingSettings = false; }
-    log("FlankPane: scene backgrounded (fg false, backgrounded true, occluded true)");
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
@@ -254,7 +235,7 @@ function backgroundScene(scene) {
 // scene settings (written only when drifted), view attachment/bounds/transform
 // via layout(), keyboard lock + fit. Quiet when nothing drifted.
 function reassert(reason, quietLog) {
-  if (!hosted || minimizedBid || !frame || !ui) return;
+  if (!hosted || !frame || !ui) return;
   safe("reassert " + reason, () => {
     setForeground(hosted.scene, true, quietLog);
     if (hosted.view) {
@@ -286,7 +267,7 @@ function keyboardWindow() {
 // itself is untouched and the fit can simply be removed again.
 const KEY_PATHS = ["transform.scale", "transform.translation.x", "transform.translation.y"];
 function fitKeyboard(win, sync) {
-  if (!hosted || minimizedBid || !frame) return;
+  if (!hosted || !frame) return;
   win = win || keyboardWindow();
   if (!win) return;                   // created on first use; didPresentScene refits
   const [sw, sh] = screenSize();
@@ -343,7 +324,7 @@ function lockKeyboard() {
     if (typeof whenGone === "function") whenGone(lock, "invalidate", 0);
     log("FlankPane: keyboard locked to", hosted.bid);
     fitKeyboard();
-    after(1, () => { if (hosted && hosted.keyboard && !minimizedBid) fitKeyboard(); });
+    after(1, () => { if (hosted && hosted.keyboard) fitKeyboard(); });
   }
 }
 function endKeyboard() {
@@ -353,7 +334,7 @@ function endKeyboard() {
   safe("keyboard unlock", () => lock.invalidate());
   log("FlankPane: keyboard lock released");
 }
-// Keyboard state must not survive minimize/close/reopen: a stale lastKeyUp
+// Keyboard state must not survive minimize(=close)/reopen: a stale lastKeyUp
 // (keyboard was up when the pane closed, down event arrived while unhosted)
 // deduped the next genuine up, so the second tap showed no keyboard.
 function resetKeyboardState() {
@@ -527,7 +508,7 @@ function build() {
   // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
   // Tap top or bottom = minimize (Perez: minimize is closing the pane;
-  // the sidebar restores it); pan on either drags the window.
+  // the sidebar reopens it); pan on either drags the window.
   // DebugWindowGestureAreas paints top purple / bottom orange 0.32 with a
   // 1pt border; normally near-clear black 0.012 -- NOT clearColor, because
   // the pass-through window lets touches fall through fully transparent
@@ -673,7 +654,6 @@ function sidebarApps() {
   });
   const list = [...new Set([...pinned, ...recents, ...extra])]
     .filter(bid => bid && bid !== frontApp).slice(0, count);
-  if (minimizedBid && !list.includes(minimizedBid)) list.unshift(minimizedBid);
   return list.slice(0, 8);
 }
 function hideSidebar() {
@@ -729,12 +709,6 @@ function showSidebar() {
     icon.setContentMode_(2);           // aspect fill, like native
     icon.setUserInteractionEnabled_(false);
     row.addSubview_(icon);
-    if (bid === minimizedBid) {
-      const dot = cls("UIView").alloc().initWithFrame_([34, 2, 8, 8]);
-      dot.setBackgroundColor_(color("systemBlueColor"));
-      dot.layer().setCornerRadius_(4); dot.setUserInteractionEnabled_(false);
-      row.addSubview_(dot);
-    }
     ui.sidebar.addSubview_(row);
     sidebarRows.push(row);
     sidebarRowFrames.push([railX + 10, railY + 10 + i * 60, 44, 44]);
@@ -779,13 +753,11 @@ function openPane(bid) {
     log("FlankPane: open ignored for", bid, "(already opening", pendingBid + ")");
     return;
   }
-  if (bid === minimizedBid && hosted) { restorePane(); return; }
-  if (openBid === bid && hosted && !minimizedBid) { closePane(); return; }
+  if (openBid === bid && hosted) { closePane(); return; }
   if (bid === frontApp) { log("FlankPane:", bid, "is already open full screen, not hosting it"); return; }
   if (!build()) return;
   const switching = !!hosted;
-  if (switching) log("FlankPane: switching from", openBid,
-                     minimizedBid ? "(minimized) to" : "to", bid, "-- tearing down first");
+  if (switching) log("FlankPane: switching from", openBid, "to", bid, "-- tearing down first");
   closePane();                                   // one pane at a time
   openBid = bid;
   frame = storedFrame(bid) || defaultFrame();
@@ -804,7 +776,7 @@ function openPane(bid) {
   pendingBid = bid;
   log("FlankPane: opening", bid);
   const id = ++openId;
-  // After tearing down a (minimized) presenter, give SpringBoard a tick to
+  // After tearing down a presenter, give SpringBoard a tick to
   // settle before creating the next presenter in the same turn -- same-turn
   // deactivate/invalidate + create/activate resprang on device (v0.6.4).
   if (switching) after(0.08, () => { log("FlankPane: switch settle done, hosting", bid);
@@ -812,37 +784,24 @@ function openPane(bid) {
   else inTurn(() => waitForScene(bid, id, 0));
 }
 function minimizePane() {
-  if (!openBid || minimizedBid || !ui) return;
+  // Minimize = close (Perez), but with the native close animation:
+  // .30s shrink + fade first, unhost only when the animation finishes.
+  // No backgrounded/occluded scene writes -- true-background minimize
+  // rebooted the phone. Sidebar tap reopens the app from scratch.
+  if (!openBid || !ui) return;
+  const bid = openBid;
   resetKeyboardState();
   saveFrame();
-  minimizedBid = openBid;
-  endKeyboard();
-  if (hosted) backgroundScene(hosted.scene);
-  setChromeVisible(false);
-  animatePaneOut(() => { if (ui && minimizedBid) ui.pane.setHidden_(true); });
   hideSidebar();
-  log("FlankPane: minimized", minimizedBid, "(restore from the sidebar)");
-}
-function restorePane() {
-  if (!minimizedBid || !hosted) return;
-  resetKeyboardState();
-  minimizedBid = null;
-  ui.pane.setHidden_(false);
-  setChromeVisible(true);
-  animatePaneIn();
-  ui.window.setHidden_(false);
-  setForeground(hosted.scene, true);
-  layout();
-  lockKeyboard();
-  reassert("restore");
-  log("FlankPane: restored", openBid);
+  log("FlankPane: minimized", bid, "(closing after animation; reopen from the sidebar)");
+  animatePaneOut(() => { if (openBid === bid) closePane(); });
 }
 function closePane() {
   openId++; pendingBid = null;
   saveFrame();
-  // Clear open/minimized BEFORE teardown: hooks firing during unhost must
-  // not see a stale minimizedBid fighting the next hosted app (v0.6.4).
-  openBid = null; minimizedBid = null; resetKeyboardState();
+  // Clear openBid BEFORE teardown: hooks firing during unhost must not
+  // see stale state fighting the next hosted app.
+  openBid = null; resetKeyboardState();
   inTurn(unhost);
   if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }
   log("FlankPane: closed");
@@ -939,7 +898,7 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 // re-shows our window/pane if anything hid them while a pane is open.
 if (typeof every === "function") every(3, () => {
   try {
-    if (ui && enabled && openBid && !minimizedBid) {
+    if (ui && enabled && openBid) {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
     reassert("keep-alive");
@@ -950,7 +909,7 @@ hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
   try {
     const locked = has(self, "lockState") && Number(quiet(() => self.lockState())) !== 0;
     if (locked) { if (sidebarShown) hideSidebar(); }
-    else if (hosted && !minimizedBid) reassertSoon("unlock");
+    else if (hosted) reassertSoon("unlock");
   } catch (e) { log("FlankPane lockstate:", String(e)); }
 });
 // Going home backgrounds every app, the hosted one too: re-foreground after.
@@ -959,7 +918,7 @@ hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   try {
     frontApp = (display && has(display, "bundleIdentifier"))
       ? quiet(() => display.bundleIdentifier()) : null;
-    if (hosted && !minimizedBid && frontApp !== hosted.bid) {
+    if (hosted && frontApp !== hosted.bid) {
       after(0.4, () => reassert("front-change"));
       after(1.2, () => reassert("front-change-settled"));
     }
@@ -988,25 +947,24 @@ function interceptSettings(self, settings) {
   const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
   const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
   const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
-  const wantFg = !(minimizedBid && hosted && minimizedBid === hosted.bid);
-  if (curFg === wantFg && frameOk && !!curOccluded === !wantFg) return null; // ours
+  if (curFg === true && frameOk && !curOccluded) return null; // ours
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
   // Any failure while mutating the copy: drop it, orig runs with the
   // system's original settings untouched (pump-mode ObjC exceptions and
   // half-mutated settings both end SpringBoard).
   try {
-    if (has(copy, "setForeground:")) copy.setForeground_(wantFg);
-    if (has(copy, "setBackgrounded:")) copy.setBackgrounded_(!wantFg);
-    if (has(copy, "setOccluded:")) copy.setOccluded_(!wantFg);
-    if (wantFg && has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
+    if (has(copy, "setForeground:")) copy.setForeground_(true);
+    if (has(copy, "setBackgrounded:")) copy.setBackgrounded_(false);
+    if (has(copy, "setOccluded:")) copy.setOccluded_(false);
+    if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
     if (has(copy, "setFrame:")) copy.setFrame_(target);
   } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
         "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
-        "-> fg " + wantFg + " frame " + target.join(","));
+        "-> fg true frame " + target.join(","));
   return copy;
 }
 hook("FBScene", "updateSettings:withTransitionContext:completion:",
@@ -1016,7 +974,7 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
        catch (e) { log("FlankPane intercept:", String(e)); }
        const r = orig(intercepted || settings, context, completion);
        try {
-         if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
+         if (hosted && !updatingSettings) reassertSoon("scene-settings");
        } catch (e) { log("FlankPane scene-settings:", String(e)); }
        return r;
      });
@@ -1093,7 +1051,7 @@ function keyboardAt(source, up, rawFrame, timing) {
     if (up) { keyboardHidePending = false; keyboardShowPending = true; }
     else { keyboardHidePending = true; keyboardShowPending = false; }
   }
-  if (hosted && !minimizedBid && lastKeyUp === !!up &&
+  if (hosted && lastKeyUp === !!up &&
       (!up || Math.abs(keyH - lastKeyH) < 20)) {
     // Duplicate event: don't log/restart, but still re-apply fit+shift --
     // some apps only avoid once their input is up, and a swallowed repeat
@@ -1105,7 +1063,7 @@ function keyboardAt(source, up, rawFrame, timing) {
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
       "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
       "sync", lastKeyTiming.duration.toFixed(2) + "s");
-  if (!hosted || minimizedBid) { lastKeyUp = null; lastKeyH = 0; return; }
+  if (!hosted) { lastKeyUp = null; lastKeyH = 0; return; }
   const prevKeyH = lastKeyH;
   lastKeyUp = !!up; lastKeyH = keyH;
   keyboardVisualGeneration++;          // native: ++visual per real transition
@@ -1161,7 +1119,7 @@ hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, 
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
        try {                            // fit as it presents, before orig settles it
-         if (hosted && !minimizedBid)
+         if (hosted)
            fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
              ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
              { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
@@ -1227,12 +1185,12 @@ onPrefs(() => {
   const shape = String(pref("aspect")) + "/" + String(pref("width"));
   if (shape !== lastShape) {
     lastShape = shape;
-    if (openBid && !minimizedBid) { frame = defaultFrame(); layout(); saveFrame(); }
+    if (openBid) { frame = defaultFrame(); layout(); saveFrame(); }
   }
   safe("trigger pref", () => {
     if (!build()) return;
     layoutTrigger();
-    if (openBid && !minimizedBid) layout();
+    if (openBid) layout();
     if (pref("trigger") === false) hideSidebar();
   });
 });
