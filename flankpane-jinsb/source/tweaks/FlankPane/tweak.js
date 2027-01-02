@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.2) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.1";
+const VERSION = "0.9.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -184,16 +184,20 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // sceneX clamped >= 0), so the keyboard frame the app receives overlaps
 // the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
-// The app lifts its input keyH canvas points = keyH*k on screen and the
-// displayed keyboard is keyH*kf tall; shift = keyH*(kf-k) balances the
-// scale difference. But that alone left the input bar covered on device
-// (Douyin comment bar, v0.9.0 photo): bars anchored at the canvas bottom
-// are lifted only to the keyboard's top edge in canvas points, and the
-// bar's own height (input accessory / safe-area part the app does not
-// count in the overlap) stays behind the displayed keyboard. Native
-// relayouts the whole viewport so the bar clears; JS adds one input-bar
-// height (64 canvas pt, scaled by k) to the shift so the bar's bottom
-// sits flush above the keyboard top. Scene frame never changes for
+// Native does NO input-avoidance shift at all (FPDebugScene:
+// inputAvoidanceDisabled / disabledAfterDeviceFailure). It preserves the
+// logical canvas AND the keyboard coordinate reference: scene frame =
+// canvas and displayConfiguration = copyWithOverrideBounds(canvas bounds)
+// (FPSceneAdapter mount), FPSceneSetKeyboardDock only stores the host
+// preference, system owns keyboard geometry in that reference, and the
+// app lifts its own input correctly. JS was missing the display
+// override, so the app got keyboard geometry in full-screen reference
+// while living on the 414x736 canvas -- Douyin's comment bar stayed
+// covered (v0.9.0 photo). applyDisplayOverride below writes it (and
+// restores the original on handback, native referenceOriginal).
+// Remaining shift is only the JS keyboard-fit scale difference: app
+// lifts keyH*k on screen, displayed keyboard is keyH*kf tall, shift =
+// keyH*(kf-k) balances that. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -220,11 +224,34 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH > 0 ? keyFrameH * (kf - k) + 64 * k : 0; // scale diff + input bar
+  const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
+// Native referenceOriginal/referenceWritten: save the scene's original
+// displayConfiguration, write copyWithOverrideBounds(canvas) while
+// hosted, restore the original when handing the scene back.
+let origDisplay = null, displayOverrideLogged = false;
+function applyDisplayOverride(copy, current) {
+  if (!has(copy, "setDisplayConfiguration:") || !has(current, "displayConfiguration")) return;
+  const source = quiet(() => current.displayConfiguration());
+  if (!source || !has(source, "copyWithOverrideBounds:")) return;
+  if (!origDisplay) origDisplay = source;
+  const c = canvasGeometry();
+  const repl = quiet(() => source.call("copyWithOverrideBounds:", [0, 0, c.canvasW, c.canvasH]));
+  if (!repl) return;
+  copy.call("setDisplayConfiguration:", repl);
+  if (!displayOverrideLogged) { displayOverrideLogged = true;
+    log("FlankPane: display override bounds", c.canvasW + "x" + c.canvasH,
+        "(native keyboard coordinate reference)"); }
+}
+function restoreDisplay(copy) {
+  if (!origDisplay || !has(copy, "setDisplayConfiguration:")) return;
+  copy.call("setDisplayConfiguration:", origDisplay);
+  origDisplay = null; displayOverrideLogged = false;
+  log("FlankPane: display configuration restored");
+}
 function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
@@ -250,6 +277,7 @@ function setForeground(scene, value, quietLog) {
     // Never write backgrounded/occluded state ourselves -- the v0.6.2
     // true-background minimize did that and the phone rebooted (Perez).
     if (has(settings, "setFrame:")) settings.setFrame_(target);
+    if (value) applyDisplayOverride(settings, current); else restoreDisplay(settings);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
@@ -1089,6 +1117,7 @@ function interceptSettings(self, settings) {
     if (has(copy, "setOccluded:")) copy.setOccluded_(false);
     if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
     if (has(copy, "setFrame:")) copy.setFrame_(target);
+    applyDisplayOverride(copy, settings);
   } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
