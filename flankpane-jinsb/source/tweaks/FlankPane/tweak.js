@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.7";
+const VERSION = "0.9.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -69,6 +69,7 @@ let paneAnimToken = 0;                 // appearance/minimize animation generati
 let paneClosing = false;               // minimize animation in flight: keep-alive must not re-show
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
 let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
+let keyGoneChecks = 0;                // consecutive keep-alive window-gone checks
 let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // settle timers cannot restart/snap a
                                       // newer transition (same-sig guard failed)
@@ -379,6 +380,12 @@ function keyboardWindow() {
   const input = focus && has(focus, "inputUISceneController") &&
                 quiet(() => focus.inputUISceneController());
   return input ? quiet(() => input.hostingWindow()) : null;
+}
+function keyboardWindowVisible() {
+  const win = keyboardWindow(), [, sh] = screenSize();
+  if (!win || quiet(() => win.isHidden()) === true) return false;
+  const wf = quiet(() => win.frame());
+  return !Array.isArray(wf) || wf[1] < sh - 50;
 }
 // Scale the keyboard window's layer into the pane: same width as the pane, centred
 // on it, bottom flush with the pane bottom. Never-ending animations, so the window
@@ -1125,15 +1132,25 @@ if (typeof every === "function") every(3, () => {
     // no source reported the transition, the keyboard window's own
     // visibility is the truth -- drive the state machine from it.
     if (hosted && frame && !paneClosing) {
-      const win = keyboardWindow(), [, sh] = screenSize();
-      const wf = win && quiet(() => win.frame());
-      const visible = !!win && quiet(() => win.isHidden()) !== true &&
-        (!Array.isArray(wf) || wf[1] < sh - 50);
+      const [, sh] = screenSize();
+      const visible = keyboardWindowVisible();
       // Down-direction only: the window can stay on-screen after a
       // dismiss, so visible!=up; present/switcher own the up transition.
-      if (!visible && lastKeyUp === true) {
-        log("FlankPane: keyboard keep-alive: window gone, no down event -> restore");
-        keyboardAt("keepalive", false, [0, sh, screenSize()[0], 0]);
+      // v0.9.7 device log: during a layout switch the window briefly
+      // vanished, one keep-alive check dropped avoidance (shift 56->0)
+      // and the next up bounced it back. Require two consecutive gone
+      // checks (~6s) before restoring; a real hide reports a real
+      // down frame long before that.
+      if (visible) keyGoneChecks = 0;
+      else if (lastKeyUp === true) {
+        keyGoneChecks++;
+        if (keyGoneChecks < 2)
+          log("FlankPane: keyboard keep-alive: window gone check", keyGoneChecks,
+              "waiting for confirmation (layout switch?)");
+        else {
+          log("FlankPane: keyboard keep-alive: window gone confirmed, no down event -> restore");
+          keyboardAt("keepalive", false, [0, sh, screenSize()[0], 0]);
+        }
       }
     }
   } catch (e) { log("FlankPane keep-alive:", String(e)); }
@@ -1728,7 +1745,7 @@ function keyboardAt(source, up, rawFrame, timing) {
   // as a fresh transition, recomputed shift and the chat box bounced.
   // Freeze keyFrameH/shift, only re-fit the layer. Same-height repeats
   // keep exact 0.7.9 behaviour (re-apply fit+shift) below.
-  if (up) keyDownToken++;   // any up cancels a pending zero-frame down
+  if (up) { keyDownToken++; keyGoneChecks = 0; } // any up cancels pending down
   if (hosted && up && lastKeyUp === true && keyH !== keyFrameH && !(keyEstimated && real)) {
     keyDownToken++;
     if (keyH !== lastIgnoredKeyH) {
@@ -1748,6 +1765,15 @@ function keyboardAt(source, up, rawFrame, timing) {
         "ignored (layout switch unless no up follows)");
     after(0.6, () => {
       if (token !== keyDownToken || !hosted || lastKeyUp !== true) return;
+      // v0.9.7 log: layout switch emitted zero-frame downs and NO up
+      // followed within 0.6s, so avoidance dropped then bounced back
+      // on the next up. Native didHide is ignored while the keyboard
+      // is still visible -- recheck the window before restoring.
+      if (keyboardWindowVisible()) {
+        log("FlankPane: keyboard zero-frame down but window still visible, keeping avoidance");
+        fitKeyboard(null, { up: true, keyH: keyFrameH });
+        return;
+      }
       lastKeyUp = false; lastKeyH = 0; lastIgnoredKeyH = 0;
       keyboardVisualGeneration++;
       keyFrameH = 0; keyEstimated = false; keyTop = null;
