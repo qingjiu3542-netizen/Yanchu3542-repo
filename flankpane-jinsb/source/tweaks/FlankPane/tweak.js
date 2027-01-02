@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.2.2";
+const VERSION = "1.2.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -370,11 +370,14 @@ function keyboardWindow() {
                 quiet(() => focus.inputUISceneController());
   return input ? quiet(() => input.hostingWindow()) : null;
 }
-// Scale the keyboard window's layer into the pane: same width as the pane, centred
-// on it, bottom flush with the pane bottom. Never-ending animations, so the window
-// itself is untouched and the fit can simply be removed again.
+// The keyboard is an INDEPENDENT scene/window (PullOver: "iOS draws the
+// keyboard in a window of its own over the whole screen"), presented by
+// SBInputUISceneController -- not part of the hosted app scene. Focus lock
+// routes it to the hosted scene; this scales that window's layer into the
+// 9:16 pane (same scale as presentation view, tx/ty because pane moves).
+// Never-ending animations, so the window itself is untouched.
 const KEY_PATHS = ["transform.scale", "transform.translation.x", "transform.translation.y"];
-function fitKeyboard(win, sync) {
+function fitKeyboard(win, sync, force) {
   if (!hosted || !frame) return;
   win = win || keyboardWindow();
   if (!win) return;                   // created on first use; didPresentScene refits
@@ -388,7 +391,7 @@ function fitKeyboard(win, sync) {
   if (!layer) return;
   const values = [k, tx, ty];
   const sig = values.map(n => n.toFixed(2)).join("/");
-  if (sig === keysFit && keysLayer === layer) return; // native same-state
+  if (!force && sig === keysFit && keysLayer === layer) return; // native same-state; PullOver force-refits on present/+1s
   // return: re-adding identical constant animations to the same layer on
   // every repeat/layout-switch can flash the keyboard unfitted for a frame.
   // A recreated keyboard window has a new layer, so it still re-fits.
@@ -413,7 +416,8 @@ function fitKeyboard(win, sync) {
       "pane", frame.map(n => Math.round(n)).join(","), "constant");
 }
 function unfitKeyboard() {
-  if (!keysLayer || hosted) return;   // PullOver: never unfit under a live host
+  if (hosted) { fitKeyboard(null, null, true); return; } // PullOver: reopened in meantime
+  if (!keysLayer) return;
   const layer = keysLayer; keysLayer = null; keysFit = ""; keysValues = null;
   KEY_PATHS.forEach(path => safe("keyboard unfit",
     () => layer.call("removeAnimationForKey:", "flankpane." + path)));
@@ -434,7 +438,7 @@ function lockKeyboard() {
     if (typeof whenGone === "function") whenGone(lock, "invalidate", 0);
     log("FlankPane: keyboard locked to", hosted.bid);
     fitKeyboard();
-    after(1, () => { if (hosted && hosted.keyboard) fitKeyboard(); });
+    after(1, () => { if (hosted && hosted.keyboard) fitKeyboard(null, null, true); }); // PullOver: focus moves later
   }
 }
 function endKeyboard() {
@@ -1694,7 +1698,7 @@ function logAvoid() {
       "scene frame", geo.sceneFrame.join(","),
       keyEstimated ? "(estimated height)" : "");
 }
-function keyboardAt(source, up, rawFrame, timing) {
+function keyboardAt(source, up, rawFrame, timing, keyWin) {
   const f = parseFrame(rawFrame);
   const [, sh] = screenSize();
   const real = up && f && f[3] > 100 && f[3] < sh - 100 ? f[3] : 0;
@@ -1726,7 +1730,7 @@ function keyboardAt(source, up, rawFrame, timing) {
           "ignored (keeping", Math.round(keyFrameH) + ", shift frozen)");
     }
     if (!hosted.keyboard) lockKeyboard();
-    fitKeyboard(null, { up: true, keyH: keyFrameH });
+    fitKeyboard(keyWin, { up: true, keyH: keyFrameH }, !!keyWin);
     return;
   }
   // Layout switch also emits a spurious zero-frame down (0,0,0,0; a real
@@ -1747,7 +1751,7 @@ function keyboardAt(source, up, rawFrame, timing) {
     // left their chat box covered (WeChat avoided, others didn't).
     if (up) { keyFrameH = keyH; if (real) keyEstimated = false;
               if (!hosted.keyboard) lockKeyboard();
-              fitKeyboard(null, { up: true, keyH }); applyKeyboardShift(); }
+              fitKeyboard(keyWin, { up: true, keyH }, !!keyWin); applyKeyboardShift(); }
     return;
   }
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
@@ -1768,7 +1772,7 @@ function keyboardAt(source, up, rawFrame, timing) {
     // own avoidance, so input and keyboard move together. Scene frame is
     // constant; layout() only logs the avoid line, geometry is unchanged.
     if (!hosted.keyboard) lockKeyboard();
-    fitKeyboard(null, sync);
+    fitKeyboard(keyWin, sync, !!keyWin);
     applyKeyboardShift(); // one setCenter: minimal shift, no layout sequence
     logAvoid();           // no layout(): identity-reset sequence made input lag
   } else {
@@ -1808,7 +1812,14 @@ hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, 
 // The keyboard window may not exist when the lock is taken; fit it as it presents.
 hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
      (self, orig, presenter, scene) => {
+       orig(); // PullOver: independent keyboard scene presents FIRST
        try {
+         // Only this presenter knows the new keyboard window yet;
+         // inputUISceneController.hostingWindow() may still be stale/null.
+         const keyWin = presenter && has(presenter, "hostingWindowForScene:")
+           ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null;
+         if (hosted) log("FlankPane: independent keyboard scene presented, window",
+                         keyWin ? "exact" : "unknown (fallback lookup)");
          if (hosted && lastKeyUp !== true) {
            // Native hears UIKeyboardWillShow for EVERY app; JS pump cannot
            // observe notifications, and switcher/arbiter only report some
@@ -1818,14 +1829,12 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
            // estimated height (shift error <1pt); a later real frame
            // corrects it once. Already up: native same-state, fit only.
            log("FlankPane: keyboard present without switcher up -> avoid (estimated)");
-           keyboardAt("present", true, null);
+           keyboardAt("present", true, null, null, keyWin);
          } else if (hosted)
-           fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
-             ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null,
+           fitKeyboard(keyWin,
              { duration: lastKeyTiming.duration, curve: lastKeyTiming.curve,
-               up: keyTop !== null, keyH: keyFrameH });
+               up: keyTop !== null, keyH: keyFrameH }, true);
        } catch (e) { log("FlankPane keyboard present:", String(e)); }
-       orig();
      });
 
 // ---- long-press an icon -> 用浮窗打开 ----
@@ -1909,4 +1918,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard native canvas + display derivation, exact reference-compensation shift, sync, layout-switch frozen" + ")");
+    "keyboard independent scene (PullOver present-first exact window), native canvas, exact compensation, sync, layout-switch frozen" + ")");
