@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.7) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.8) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.7";
+const VERSION = "0.8.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -67,6 +67,7 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // settle timers cannot restart/snap a
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
+let keyDownToken = 0, lastIgnoredKeyH = 0; // layout-switch freeze / down debounce
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
@@ -360,6 +361,7 @@ function resetKeyboardState() {
   lastKeyUp = null; lastKeyH = 0; lastAvoid = -1;
   keyboardShowPending = false; keyboardHidePending = false;
   keyboardVisualGeneration++;          // invalidate any pending settle timer
+  keyDownToken++; lastIgnoredKeyH = 0;
   keyFrameH = 0; keyEstimated = false; keyTop = null; appliedShift = 0;
 }
 function host(bid, scene) {
@@ -1574,13 +1576,51 @@ function keyboardAt(source, up, rawFrame, timing) {
     if (up) { keyboardHidePending = false; keyboardShowPending = true; }
     else { keyboardHidePending = true; keyboardShowPending = false; }
   }
-  if (hosted && lastKeyUp === !!up &&
-      (!up || Math.abs(keyH - lastKeyH) < 20)) {
-    // Duplicate event: don't log/restart, but still re-apply fit+shift --
-    // some apps only avoid once their input is up, and a swallowed repeat
-    // left their chat box covered (WeChat avoided, others didn't).
-    if (up) { keyFrameH = keyH; if (!hosted.keyboard) lockKeyboard();
-              fitKeyboard(null, { up: true, keyH }); applyKeyboardShift(); }
+  // Layout switch while the keyboard is already up (Perez: tapping the
+  // keyboard's layout-switch key made the chat box bounce). Device log
+  // v0.8.7: keyH 308 -> 374 -> 367 -> 329 -> 374 -> 327 while visible,
+  // each treated as a fresh transition: shift recomputed 6->8->7->7->8->7
+  // and the fp.shift compensation animation restarted mid-flight, so the
+  // pane/chat box jumped on every switch. Native setKeyboardVisible:
+  // returns early when the visible state is unchanged -- mirror that:
+  // freeze keyFrameH/shift at the first up, only re-fit the keyboard
+  // layer (its window may be recreated by the switch). The frozen shift
+  // is at most ~2pt off for another layout (shift = keyH*(kf-k), kf-k
+  // ~0.02), invisible next to the bounce it removes. Also cancels a
+  // pending debounced down (spurious down->up during a switch).
+  if (hosted && up && lastKeyUp === true) {
+    keyDownToken++;
+    if (keyH !== keyFrameH && keyH !== lastIgnoredKeyH) {
+      lastIgnoredKeyH = keyH;
+      log("FlankPane: keyboard layout switch keyH", Math.round(keyH),
+          "ignored (keeping", Math.round(keyFrameH) + ", shift frozen)");
+    }
+    if (!hosted.keyboard) lockKeyboard();
+    fitKeyboard(null, { up: true, keyH: keyFrameH });
+    return;
+  }
+  if (hosted && lastKeyUp === !!up && !up) return; // repeated down
+  // Spurious down->up while switching layouts (log: down 0,0,0,0 then up
+  // again immediately) reset shift to 0 and back, bouncing the chat box.
+  // Debounce a real down briefly: if an up follows within 0.18s it is a
+  // layout switch (handled above, token cancelled, shift never moved);
+  // a genuine hide applies after the delay with the usual compensation.
+  if (hosted && !up && lastKeyUp === true) {
+    const token = ++keyDownToken;
+    log("FlankPane: keyboard down from", source,
+        "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
+        "sync", lastKeyTiming.duration.toFixed(2) + "s");
+    after(0.18, () => {
+      if (token !== keyDownToken || !hosted || lastKeyUp !== true) return;
+      lastKeyUp = false; lastKeyH = 0; lastIgnoredKeyH = 0;
+      keyboardVisualGeneration++;
+      keyFrameH = 0; keyEstimated = false; keyTop = null;
+      fitKeyboard(null, { duration: lastKeyTiming.duration,
+                          curve: lastKeyTiming.curve, up: false, keyH: 0 });
+      applyKeyboardShift();      // shift back to 0
+      logAvoid();
+      after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
+    });
     return;
   }
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
