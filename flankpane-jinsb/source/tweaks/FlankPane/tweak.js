@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.8";
+const VERSION = "1.4.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -660,8 +660,9 @@ function waitForScene(bid, id, attempt) {
 // ---- motion (native visual params, PullOver-safe implementation) ----
 // Visuals are Perez's native panel motion: launch/opening corner pop
 // .70s from scale .01 at the screen bottom-right (default AnimationStyle
-// 1); minimize .30s shrink + fade;
-// sidebar in .42s / out .32s, tucked +80. Implementation is layer-only
+// 1); minimize .38s shrink + fade; sidebar in .42s / out .36s, tucked
+// +80; keyboard lift keeps keyboard duration. Whole set unified on the
+// iOS 27 spring family (curves 8/9/10 in layerAnim) in v1.4.9. Implementation is layer-only
 // CABasicAnimation exactly as v0.7.9 (device-safe): presentation only,
 // never layout(), no CASpring/CAKeyframe (v0.8.0 rebooted), and no
 // beginAnimations -- that global context captured keyboard geometry
@@ -677,13 +678,21 @@ function layerAnim(view, key, path, from, to, dur, curve) {
     // Native animates the viewport with the keyboard's own duration/curve
     // ((curve&7)<<16); curve 7 is the keyboard curve, approximated by its
     // cubic-bezier control points. Other curves map to the named functions.
-    // Curve 8: spring overshoot without CASpringAnimation (rebooted in
-    // v0.8.0). Cubic-bezier y > 1 overshoots past the end value then
-    // settles back -- easeOutBack (0.34, 1.56, 0.64, 1) peaks ~10% past
-    // target, matching native damping .60 overshoot (~9.5%). Same safe
-    // functionWithControlPoints route as the keyboard curve above.
-    let tf = curve === 8 && quiet(() => cls("CAMediaTimingFunction")
-      .call("functionWithControlPoints::::", 0.34, 1.56, 0.64, 1));
+    // iOS 27 spring family without CASpringAnimation (rebooted in v0.8.0):
+    // cubic-bezier y outside [0,1] gives spring overshoot/anticipation on
+    // plain CABasicAnimation, same safe functionWithControlPoints route
+    // as the keyboard curve. 8 = strong entrance overshoot easeOutBack
+    // (0.34,1.56,0.64,1) ~10% past target = native damping .60; 9 = exit
+    // anticipation easeInBack (0.36,0,0.66,-0.56) pulls back slightly
+    // before leaving (overshoot on a shrink-to-.01 would flip scale
+    // negative); 10 = soft spring (0.34,1.35,0.64,1) ~5% overshoot for
+    // sidebar-in and keyboard lift, where strong overshoot would bounce
+    // the chat box off the keyboard top.
+    const spring = curve === 8 ? [0.34, 1.56, 0.64, 1] :
+                   curve === 9 ? [0.36, 0, 0.66, -0.56] :
+                   curve === 10 ? [0.34, 1.35, 0.64, 1] : null;
+    let tf = spring && quiet(() => cls("CAMediaTimingFunction")
+      .call("functionWithControlPoints::::", spring[0], spring[1], spring[2], spring[3]));
     if (!tf && curve === 7) tf = quiet(() => cls("CAMediaTimingFunction")
       .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
     if (!tf) tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:",
@@ -722,13 +731,13 @@ function animatePaneIn() {
   after(0.75, () => { if (token === paneAnimToken && ui)
     clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty"]); });
 }
-function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
+function animatePaneOut(done) {          // minimize: spring-anticipation shrink + fade, .38s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true;
-  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3);
-  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.3);
-  after(0.32, () => {
+  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.38, 9);
+  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.38, 9);
+  after(0.4, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
     // Hide before unhosting so teardown never flashes content; model
     // transform/alpha already sit at the end state, nothing snaps back
@@ -1051,13 +1060,13 @@ function hideSidebar() {
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
   if (!quiet(() => ui.sidebar.isHidden())) {
-    // native timing .32s out to tucked (+80), backdrop fades, then hide;
+    // .36s spring-anticipation out to tucked (+80), backdrop fades, then hide;
     // layer-only like v0.7.9, model geometry stays at the final frame
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.32);
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.32);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.32);
+    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.36, 9);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.36, 9);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.36, 9);
     const token = sidebarToken;
-    after(0.34, () => { if (token === sidebarToken && ui && !sidebarShown) {
+    after(0.38, () => { if (token === sidebarToken && ui && !sidebarShown) {
       ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
       ui.sidebar.setAlpha_(0); ui.backdrop.setAlpha_(0);
       clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
@@ -1129,9 +1138,9 @@ function showSidebar() {
   ui.backdrop.setAlpha_(1);
   clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
   clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
-  layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42);
-  layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42);
-  layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42);
+  layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 10);
+  layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42, 10);
+  layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42, 10);
   sidebarShown = true;
   const token = sidebarToken;
   // Settle reassert: if the slide-in animation's model/presentation state
@@ -1909,7 +1918,7 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
   const delta = geo.lift - oldLift;
   if (ui && Math.abs(delta) > 0.5) {
     [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean).forEach(v =>
-      layerAnim(v, "fp.kblift", "transform.translation.y", delta, 0, dur, curve));
+      layerAnim(v, "fp.kblift", "transform.translation.y", delta, 0, dur, 10));  // soft spring, keyboard duration kept
     const gen = keyboardVisualGeneration;
     after(dur + 0.05, () => { if (gen === keyboardVisualGeneration && ui)
       [ui.pane, ui.areaTop, ui.areaBottom].filter(Boolean)
