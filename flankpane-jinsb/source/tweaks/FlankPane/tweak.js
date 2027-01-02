@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.16";
+const VERSION = "1.6.17";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1010,14 +1010,10 @@ function build() {
   paintTrigger();
   ui.trigger.setClipsToBounds_(true);
   win.addSubview_(ui.trigger);
-  // Trigger is swipe-in only (Perez): no tap recognizer on the strip.
-  // Plus PullOver-style hold: long-press the strip, slide up/down with
-  // the same finger to choose, release opens (behaviour reference only;
-  // own layer-only animation, no beginAnimations).
+  // Trigger is swipe-in only (Perez): no tap and no long-press
+  // hold-select on the strip. PullOver was only the smoothness
+  // reference for the rail/highlight animation, not a new gesture.
   gesture("UIPanGestureRecognizer", "fp-trigger-pan", ui.trigger);
-  const hold = gesture("UILongPressGestureRecognizer", "fp-trigger-hold", ui.trigger);
-  quiet(() => hold.setMinimumPressDuration_(0.30));
-  quiet(() => hold.setAllowableMovement_(1000));   // slide to choose, don't cancel
 
   // Notification pull capture strip: whole banner, in our own
   // window. Truly clear + hitTestsAsOpaque, same as the gesture areas.
@@ -1946,16 +1942,15 @@ function sidebarRowFrame(i) {
   return [f[0], f[1] - off, f[2], f[3]];
 }
 let lastRailHighlight = -2, railHaptic = null, railHighlightTracks = [];
-function highlightSidebarAt(point, yOnly) {
+function highlightSidebarAt(point) {
   let hit = -1;
   if (point) sidebarRowFrames.forEach((base, i) => { const f = sidebarRowFrame(i);
-    // Hold-select: the finger stays on the edge strip, so the row is
-    // chosen by height alone; drag-select still needs the finger on it.
-    if ((yOnly || (point[0] >= f[0] && point[0] < f[0] + f[2])) &&
+    // Drag-select needs the finger on the row itself.
+    if (point[0] >= f[0] && point[0] < f[0] + f[2] &&
         point[1] >= f[1] && point[1] < f[1] + f[3]) hit = i;
   });
   if (hit >= 0 && sidebarDisabled[hit]) hit = -1;   // grey current app: no drag-select
-  // Same row as last event: no bridge calls at all. Pan/hold changed
+  // Same row as last event: no bridge calls at all. Pan changed
   // events fire per frame; re-setting every row's transform/alpha each
   // time was the drag-select stutter.
   if (hit === lastRailHighlight) return hit;
@@ -2074,37 +2069,10 @@ function closePane() {
 // ---- gestures: recognizer name says which one; anything else is iOS's own ----
 function onPan(g, kind) {
   const state = Number(g.state());               // 1 began, 2 changed, 3 ended, 4 cancelled
-  if (kind === "fp-trigger-hold") {
-    // Hold-select (PullOver behaviour reference): long-press the strip
-    // opens the rail, sliding the same finger up/down chooses by row
-    // height, release opens the highlighted app, cancel parks the rail.
-    if (state === 1) {
-      if (triggerDrag && (triggerDrag.opened || triggerDrag.moved)) return;
-      triggerDrag = { opened: !sidebarShown, wasShown: sidebarShown, hit: -1, hold: true };
-      if (!sidebarShown) showSidebar();
-      log("FlankPane: trigger hold-select, slide up/down, release to open");
-    }
-    if (!triggerDrag || !triggerDrag.hold) return;
-    if (state >= 4) {
-      if (triggerDrag.opened && !triggerDrag.wasShown) hideSidebar();
-      triggerDrag = null; highlightSidebarAt(null); return;
-    }
-    if (sidebarShown) {
-      const point = quiet(() => g.locationInView_(ui.window));
-      triggerDrag.hit = highlightSidebarAt(point, true);
-    }
-    if (state === 3) {
-      const hit = triggerDrag.hit;
-      triggerDrag = null; highlightSidebarAt(null);
-      if (hit >= 0 && sidebarBids[hit]) { const r = sidebarRowFrame(hit); hideSidebar(); openPane(sidebarBids[hit], r); }
-    }
-    return;
-  }
   if (kind === "fp-trigger-pan") {
     // Native handlePan: inward >= 12 opens the rail mid-drag, dragging over
     // an icon highlights it (blue 4pt border), releasing on it selects it;
     // cancelling a drag that opened the rail dismisses it again.
-    if (triggerDrag && triggerDrag.hold) return;   // hold-select owns the finger
     if (state === 1) { triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 }; return; }
     if (!triggerDrag) triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 };
     const t = quiet(() => g.translationInView_(ui.window)) || [0, 0];
