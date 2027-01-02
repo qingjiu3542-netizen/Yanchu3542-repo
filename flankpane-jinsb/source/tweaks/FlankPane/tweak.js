@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,7 +22,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.3";
+const VERSION = "0.3.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -36,6 +36,8 @@ let frame = null;                     // [x, y, w, h] of the pane
 let drag = null;                      // { kind, f } while a pan is in flight
 let openId = 0, made = 0, keyTop = null;
 let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signature
+let updatingSettings = false;          // our own updateSettings, not the system's
+let reassertToken = 0;                 // debounce for scene-settings reasserts
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -132,15 +134,25 @@ function sceneOf(bid) {
 }
 // null while the app has no process yet. Locking the keyboard to nothing ends SpringBoard.
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
+function sceneTargetH() {
+  const [sw, sh] = screenSize();
+  return frame ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
+}
 function setForeground(scene, value) {
   safe("setForeground", () => {
     const current = scene.settings();
     const [sw, sh] = screenSize();
-    const sceneH = (value && frame) ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
+    const sceneH = value ? sceneTargetH() : sh;
     const curFg = has(current, "isForeground") ? !!current.isForeground() : null;
     const curFrame = has(current, "frame") ? quiet(() => current.frame()) : null;
-    const frameOk = !curFrame || (Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH);
-    if (curFg === !!value && frameOk) return;
+    const curOccluded = has(current, "isOccluded") ? !!quiet(() => current.isOccluded()) : null;
+    const frameOk = !curFrame || (Math.round(curFrame[0]) === 0 && Math.round(curFrame[1]) === 0 &&
+                    Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH);
+    if (curFg === !!value && frameOk && (!value || !curOccluded)) return;
+    if (value && hosted && scene === hosted.scene)
+      log("FlankPane: scene settings drifted (fg", curFg, "frame",
+          curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
+          "occluded", curOccluded, ") -> fg true frame 0,0," + sw + "," + sceneH);
     const settings = current.mutableCopy();
     settings.setForeground_(!!value);
     if (value) {
@@ -148,8 +160,37 @@ function setForeground(scene, value) {
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     }
     if (has(settings, "setFrame:")) settings.setFrame_([0, 0, sw, sceneH]);
-    scene.call("updateSettings:withTransitionContext:", settings, null);
+    updatingSettings = true;
+    try { scene.call("updateSettings:withTransitionContext:", settings, null); }
+    finally { updatingSettings = false; }
   });
+}
+// The system resets the hosted scene's frame/foreground and the presentation
+// view's geometry when the background scene changes (another app opened and
+// closed, home, switcher) and after resizes. Reassert everything we own:
+// scene settings (written only when drifted), view attachment/bounds/transform
+// via layout(), keyboard lock + fit. Quiet when nothing drifted.
+function reassert(reason) {
+  if (!hosted || minimizedBid || !frame || !ui) return;
+  safe("reassert " + reason, () => {
+    setForeground(hosted.scene, true);
+    if (hosted.view) {
+      if (!quiet(() => hosted.view.superview())) {
+        log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
+        ui.pane.insertSubview_belowSubview_(hosted.view, ui.bar);
+        ui.pane.bringSubviewToFront_(ui.grip);
+      }
+      if (quiet(() => hosted.scene.contentState()) === 2 &&
+          Number(quiet(() => hosted.view.alpha())) < 1)
+        hosted.view.call("setAlpha:", 1);
+    }
+    layout();
+    if (!hosted.keyboard) lockKeyboard(); else fitKeyboard();
+  });
+}
+function reassertSoon(reason) {
+  const token = ++reassertToken;
+  after(0.1, () => { if (token === reassertToken) reassert(reason); });
 }
 function keyboardWindow() {
   const focus = quiet(() => app().keyboardFocusController());
@@ -249,6 +290,8 @@ function host(bid, scene) {
   after(0.08, () => reveal(h, 0.08));
   lockKeyboard();
   log("FlankPane: hosted", bid, "via presenter");
+  const hh = hosted;
+  after(0.3, () => { if (hosted === hh) reassert("open"); });
   return true;
 }
 function reveal(h, waited) {          // black until first frame; contentState 2 = ready
@@ -516,6 +559,7 @@ function restorePane() {
   setForeground(hosted.scene, true);
   layout();
   lockKeyboard();
+  reassert("restore");
   log("FlankPane: restored", openBid);
 }
 function closePane() {
@@ -556,8 +600,7 @@ function onPan(g, kind) {
   if (state >= 3) {
     drag = null;
     saveFrame();
-    if (hosted) setForeground(hosted.scene, true);   // scene frame follows new ratio
-    fitKeyboard();                                   // pane moved/resized under it
+    reassert(kind === "fp-resize" ? "resize-end" : "drag-end");
   }
 }
 function gestured(name, g) {
@@ -577,19 +620,28 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 });
 
 // Keep the pane foreground and the keyboard locked while it is up.
-if (typeof every === "function") every(3, () => {
-  if (!hosted || minimizedBid) return;
-  setForeground(hosted.scene, true);
-  if (!hosted.keyboard) lockKeyboard(); else fitKeyboard();
-});
+if (typeof every === "function") every(3, () => reassert("keep-alive"));
 // Going home backgrounds every app, the hosted one too: re-foreground after.
 hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   orig();
   frontApp = (display && has(display, "bundleIdentifier"))
     ? quiet(() => display.bundleIdentifier()) : null;
-  if (hosted && !minimizedBid && frontApp !== hosted.bid)
-    after(0.5, () => { if (hosted && !minimizedBid) setForeground(hosted.scene, true); });
+  if (hosted && !minimizedBid && frontApp !== hosted.bid) {
+    after(0.4, () => reassert("front-change"));
+    after(1.2, () => reassert("front-change-settled"));
+  }
 });
+// Any scene-settings update while the pane is up may be the system resetting
+// our hosted scene (background app opened/closed, home, switcher). Debounced
+// reassert puts it back; reassert writes only on drift, so no feedback loop,
+// and our own updateSettings is flagged out. Object identity is not trusted
+// (pump proxies), so this fires for any scene and reassert no-ops if correct.
+hook("FBScene", "updateSettings:withTransitionContext:completion:",
+     (self, orig, settings, context, completion) => {
+       const r = orig(settings, context, completion);
+       if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
+       return r;
+     });
 hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   orig();
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
