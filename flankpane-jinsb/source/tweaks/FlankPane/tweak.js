@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.23";
+const VERSION = "1.6.24";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1297,6 +1297,7 @@ const SETTING_ROWS = [
   { key: "triggerLength", title: "触发条长度", kind: "num", min: 40, max: 160, step: 4, def: 76, unit: "" },
   { key: "triggerThickness", title: "触发条厚度", kind: "num", min: 6, max: 24, step: 1, def: 12, unit: "" },
   { key: "sidebarCount", title: "侧栏应用数", kind: "num", min: 1, max: 8, step: 1, def: 8, unit: "" },
+  { key: "sidebarOpacity", title: "侧栏透明度", kind: "num", min: 0.1, max: 1, step: 0.05, def: 0.4, unit: "", pct: true },
   { key: "remember", title: "记住窗口位置", kind: "toggle", def: true },
   { key: "notificationPull", title: "通知下拉浮窗", kind: "toggle", def: true },
   { key: "debugTriggerArea", title: "调试触发区", kind: "toggle", def: false },
@@ -1337,7 +1338,7 @@ function applySettingSideEffects(key) {
     const r = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
     ui.pane.layer().setCornerRadius_(r);
   }
-  if ((key === "sidebarCount" || key === "apps") && sidebarShown) {
+  if ((key === "sidebarCount" || key === "sidebarOpacity" || key === "apps") && sidebarShown) {
     showSidebar();                       // refresh rail, then panel back on top
     ui.window.bringSubviewToFront_(ui.settingsPanel);
   }
@@ -1799,7 +1800,7 @@ function showSidebar(inPlace) {
   const h = visible * 60 + 64 + sepExtra;   // icon area scrolls vertically above fixed four-grid row
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
-  const opacity = 0.4;   // liquid glass rail: no opacity setting (Perez), alpha fixed 1; 0.4 only for blur/black fallback
+  const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
   // Rebuilding the whole rail (glass, scroll, every row/icon/gesture
