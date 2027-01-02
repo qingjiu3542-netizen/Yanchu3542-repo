@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.2) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -32,7 +32,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.1";
+const VERSION = "0.7.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -1086,15 +1086,42 @@ function bannerViewOf(destination, presentable) {
            ", vc " + classNameOf(vc) + ")" };
 }
 function attachNotifPull(view) {
-  let attached = false;
-  const existing = has(view, "gestureRecognizers")
-    ? quiet(() => view.gestureRecognizers()) : null;
-  each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
-  if (attached) return true;
-  const g = gesture("UIPanGestureRecognizer", "fp-notif-pull", view);
-  if (g && has(g, "setCancelsTouchesInView:"))
-    quiet(() => g.setCancelsTouchesInView_(false));
-  return !!g;
+  // v0.7.1 device: view found via notificationVC.view but the pull never
+  // fired -- that view is likely not the touch-receiving layer (the banner
+  // container above it owns the system pan, which cancels/excludes ours).
+  // Gesture recognizers on ANCESTORS still receive touches that land in
+  // descendants, so attach the same-named pan to the view AND every
+  // superview up the chain (bounded, stop below the window). First commit
+  // clears notifBanner, so duplicate pans on one touch cannot double-open.
+  let levels = 0, cur = view;
+  for (let depth = 0; cur && depth < 8; depth++) {
+    if (/Window/.test(classNameOf(cur))) break;
+    if (usableView(cur)) {
+      let attached = false;
+      const existing = has(cur, "gestureRecognizers")
+        ? quiet(() => cur.gestureRecognizers()) : null;
+      each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
+      if (!attached) {
+        if (has(cur, "setUserInteractionEnabled:"))
+          quiet(() => cur.setUserInteractionEnabled_(true));
+        const g = quiet(() => gesture("UIPanGestureRecognizer", "fp-notif-pull", cur));
+        if (g) {
+          // Never swallow the banner's own touches, never delay them: the
+          // system pan/tap must keep working exactly as native.
+          if (has(g, "setCancelsTouchesInView:"))
+            quiet(() => g.setCancelsTouchesInView_(false));
+          if (has(g, "setDelaysTouchesBegan:"))
+            quiet(() => g.setDelaysTouchesBegan_(false));
+          if (has(g, "setDelaysTouchesEnded:"))
+            quiet(() => g.setDelaysTouchesEnded_(false));
+          levels++;
+        }
+      } else levels++;
+    }
+    cur = has(cur, "superview") ? quiet(() => cur.superview()) : null;
+  }
+  log("FlankPane: notification pull pan attached at", levels, "level(s)");
+  return levels > 0;
 }
 function onBannerAppear(destination, presentable) {
   if (pref("notificationPull") === false) return;
@@ -1121,14 +1148,32 @@ function onBannerAppear(destination, presentable) {
     } catch (e) { log("FlankPane banner retry:", String(e)); }
   });
 }
+let notifPullLoggedDy = -999;
 function onNotifPull(g) {
-  const state = Number(quiet(() => g.state()));   // 3 ended, 4 cancelled, 5 failed
-  if (state !== 3) return;                        // commit on release only (native)
+  const state = Number(quiet(() => g.state()));   // 1 began 2 changed 3 ended 4 cancelled 5 failed
   if (pref("notificationPull") === false || !notifBanner) return;
   const view = has(g, "view") ? quiet(() => g.view()) : null;
   const t = quiet(() => g.translationInView_(view)) || [0, 0];
   const x = Number(t[0]) || 0, y = Number(t[1]) || 0;
+  // Diagnostics (v0.7.2): v0.7.1's pull never fired on device with no log
+  // at all, so every phase logs -- began/ended/cancelled always, changed
+  // only when dy moves >= 12pt since the last log (no log spam).
+  if (state === 1) { notifPullLoggedDy = y;
+    log("FlankPane: notification pull began dy", Math.round(y)); return; }
+  if (state === 2) {
+    if (Math.abs(y - notifPullLoggedDy) >= 12) { notifPullLoggedDy = y;
+      log("FlankPane: notification pull changed dy", Math.round(y)); }
+    return;
+  }
+  if (state !== 3 && state !== 4) {
+    log("FlankPane: notification pull state", state, "dy", Math.round(y)); return;
+  }
+  log("FlankPane: notification pull", state === 3 ? "ended" : "cancelled",
+      "dy", Math.round(y), "dx", Math.round(x));
   // Native FPNCActionScope + FPNCPanRelease: downward-dominant, >= 24pt.
+  // Cancelled counts too: if the system banner pan steals the gesture
+  // mid-pull ours is cancelled, but a >= 24pt downward pull already happened
+  // (upward dismissal has dy < 0 and never commits).
   if (!(y > 0 && y > Math.abs(x) && y >= 24)) return;
   const bid = notifBanner.bid, destination = notifBanner.destination,
         presentable = notifBanner.presentable;
