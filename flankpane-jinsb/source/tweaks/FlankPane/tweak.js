@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.4";
+const VERSION = "0.9.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -71,6 +71,7 @@ let appliedShift = 0, shiftAnimToken = 0; // shift currently on the view + sync-
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
+let lastLayoutSig = "";               // skip no-op layout: identity-reset sequence flashes in pump
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -278,18 +279,37 @@ function restoreDisplay(copy) {
   origDisplay = null; displayOverrideLogged = false;
   log("FlankPane: display configuration restored");
 }
+// Native owned-scene check (FPHostBackground/FPDemand399): foreground
+// alone is not running -- backgrounded or any deactivationReasons bit
+// (switcher/app-switch sets these) pauses the hosted app even with
+// fg=true and the right frame. Read all four, guarded.
+function settingsState(settings) {
+  const reasons = has(settings, "deactivationReasons")
+    ? Number(quiet(() => settings.deactivationReasons())) : 0;
+  return {
+    fg: has(settings, "isForeground") ? !!quiet(() => settings.isForeground()) : null,
+    bg: has(settings, "isBackgrounded") ? !!quiet(() => settings.isBackgrounded()) : null,
+    occluded: has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null,
+    reasons: isFinite(reasons) ? reasons : 0,
+    frame: has(settings, "frame") ? quiet(() => settings.frame()) : null,
+  };
+}
 function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
     const [sw, sh] = screenSize();
     const target = value ? sceneTargetFrame() : [0, 0, sw, sh];
-    const curFg = has(current, "isForeground") ? !!current.isForeground() : null;
-    const curFrame = has(current, "frame") ? quiet(() => current.frame()) : null;
-    const curOccluded = has(current, "isOccluded") ? !!quiet(() => current.isOccluded()) : null;
+    const st = settingsState(current);
+    const curFg = st.fg, curFrame = st.frame, curOccluded = st.occluded;
     const frameOk = !curFrame || target.every((n, i) => Math.round(curFrame[i]) === n);
-    if (curFg === !!value && frameOk && !curOccluded) return;
+    // Handback (value=false) only needs fg/frame; hosted needs the full
+    // native running state, else switcher-paused scenes look "ours".
+    if (frameOk && (value
+        ? curFg === true && !st.bg && !curOccluded && !st.reasons
+        : curFg === false)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
-      log("FlankPane: scene settings drifted (fg", curFg, "frame",
+      log("FlankPane: scene settings drifted (fg", curFg, "bg", st.bg,
+          "reasons", st.reasons, "frame",
           curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
           "occluded", curOccluded, ") -> fg true frame " + target.join(","));
     const settings = current.mutableCopy();
@@ -322,8 +342,9 @@ function reassert(reason, quietLog) {
       if (!quiet(() => hosted.view.superview())) {
         log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
         ui.pane.addSubview_(hosted.view);
+        lastLayoutSig = "";   // re-attached view needs one real layout
+        raiseAreas();
       }
-      raiseAreas();
       if (quiet(() => hosted.scene.contentState()) === 2 &&
           Number(quiet(() => hosted.view.alpha())) < 1)
         hosted.view.call("setAlpha:", 1);
@@ -454,7 +475,7 @@ function host(bid, scene) {
   view.call("setAlpha:", 0);
   ui.pane.addSubview_(view);
   log("FlankPane: host step layout");
-  layout(); raiseAreas();
+  lastLayoutSig = ""; layout(); raiseAreas();
   log("FlankPane: host step layout done");
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
@@ -482,7 +503,7 @@ function unhost() {
   if (!hosted) { unfitKeyboard(); return; }
   unhosting = true;
   try {
-    const h = hosted;
+    const h = hosted; lastLayoutSig = "";
     log("FlankPane: unhost begin", h.bid);
     endKeyboard();                    // unfit, then release the lock, once
     hosted = null;                    // hooks re-entering during teardown see no host
@@ -727,6 +748,18 @@ function layoutTrigger() {
 }
 function layout() {
   if (!ui || !frame) return;
+  // No-op layout must be a true no-op. Reassert/keep-alive/front-change
+  // call layout() on every app switch and switcher visit; re-running the
+  // hosted-view identity->bounds->center->scale sequence through the pump
+  // renders an unscaled intermediate frame -- the pane flash Perez sees.
+  // Native never relayouts an unchanged viewport. Geometry, canvas,
+  // applied keyboard shift or hosted app changing still lays out.
+  const geo0 = keyboardGeometry();
+  const sig = frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
+              "|" + Math.round(appliedShift * 100) + "|" +
+              (hosted ? hosted.bid : "");
+  if (sig === lastLayoutSig) return;
+  lastLayoutSig = sig;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
@@ -1127,11 +1160,13 @@ function interceptSettings(self, settings) {
   if (!hosted || !frame || updatingSettings || !settings) return null;
   if (!isHostedScene(self)) return null;
   const target = sceneTargetFrame();
-  const curFg = has(settings, "isForeground") ? !!quiet(() => settings.isForeground()) : null;
-  const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
-  const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
+  const st = settingsState(settings);
+  const curFg = st.fg, curFrame = st.frame, curOccluded = st.occluded;
   const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
-  if (curFg === true && frameOk && !curOccluded) return null; // ours
+  // fg+frame alone is not ours: switcher/app-switch pauses via
+  // backgrounded/deactivationReasons while keeping fg and frame.
+  if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons)
+    return null; // ours, native running state
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
   // Any failure while mutating the copy: drop it, orig runs with the
@@ -1148,21 +1183,37 @@ function interceptSettings(self, settings) {
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
+        "bg", st.bg, "reasons", st.reasons,
         "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
         "-> fg true frame " + target.join(","));
   return copy;
 }
+// Both updateSettings variants: app-switch/switcher transitions use the
+// no-completion form too, and intercepting only the completion form let
+// those pause the hosted scene (fg kept, backgrounded/reasons set),
+// then the debounced reassert repaired it -- pause + flash. Intercept
+// before orig either way. The debounced reassert still runs as the
+// detached-view/alpha fallback, but layout() is signature-guarded, so
+// with nothing drifted it is a true no-op and never flashes.
+function onSceneSettings(self, orig, settings, context, completion) {
+  let intercepted = null;
+  try { intercepted = interceptSettings(self, settings); }
+  catch (e) { log("FlankPane intercept:", String(e)); }
+  const r = completion === undefined
+    ? orig(intercepted || settings, context)
+    : orig(intercepted || settings, context, completion);
+  try {
+    if (hosted && !updatingSettings && isHostedScene(self))
+      reassertSoon("scene-settings");
+  } catch (e) { log("FlankPane scene-settings:", String(e)); }
+  return r;
+}
 hook("FBScene", "updateSettings:withTransitionContext:completion:",
-     (self, orig, settings, context, completion) => {
-       let intercepted = null;
-       try { intercepted = interceptSettings(self, settings); }
-       catch (e) { log("FlankPane intercept:", String(e)); }
-       const r = orig(intercepted || settings, context, completion);
-       try {
-         if (hosted && !updatingSettings) reassertSoon("scene-settings");
-       } catch (e) { log("FlankPane scene-settings:", String(e)); }
-       return r;
-     });
+     (self, orig, settings, context, completion) =>
+       onSceneSettings(self, orig, settings, context, completion));
+hook("FBScene", "updateSettings:withTransitionContext:",
+     (self, orig, settings, context) =>
+       onSceneSettings(self, orig, settings, context));
 
 // ---- notification banner pull-down (native NotificationPullFloat) ----
 // Native FPNotificationFloat: the system owns the banner and its gestures;
