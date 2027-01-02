@@ -150,42 +150,37 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // with the same scale/offset as the presentation view, so the app -- which
 // receives the full-screen keyboard frame -- lifts only its input by the
 // full overlap. Native FlankPane instead puts the app on a fixed logical
-// canvas (430x764 for 9:16; short edge 430, long edge by ratio), the system
+// canvas (414x736 for 9:16; short edge 414, long edge by ratio), the system
 // owns keyboard geometry in that canvas (FPSceneSetKeyboardDock only stores
 // the host preference), and setKeyboardVisible: relayouts the viewport once
 // per state change while the app scrolls/lifts only its input.
 //
-// JS combines both: fixed canvas (430x764 at 9:16), view scale
-// k = paneW/canvasW. Perez: keyboard is 430 too -- displayed keyboard width
-// must equal paneW, so the keyboard layer is fitted at kf = paneW/screenW
-// (its logical width is the screen width), bottom-flush with the pane.
+// JS combines both: fixed canvas (414x736 at 9:16), view scale
+// k = paneW/canvasW, keyboard layer fitted at the same scale kf = k,
+// bottom-flush with the pane (Perez: back to 414).
 // The scene frame is bottom-aligned with the screen (sceneY = sh-canvasH,
 // sceneX clamped >= 0), so the keyboard frame the app receives overlaps
 // the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
-// The app lifts its input keyH canvas points = keyH*k on screen, but the
-// displayed keyboard is keyH*kf tall; since canvasW 430 > screenW, kf > k
-// and the input would sit keyH*(kf-k) too low (device: 346*(.699-.653)
-// ~= 16pt). A minimal shift of exactly that difference (one setCenter in
-// keyboardAt, no layout sequence) balances the books:
-//   app lift keyH*k + shift keyH*(kf-k) = keyboard height keyH*kf
-// Input sits flush above the full-pane-width keyboard; scene frame never
-// changes for the keyboard (no relayout, no flash). Repeated up/down
+// The app lifts its input keyH canvas points = keyH*k on screen and the
+// displayed keyboard is keyH*kf tall with kf == k, so shift = 0 and the
+// input sits flush above the keyboard; scene frame never changes for
+// the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
 function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  const canvasW = ratio >= 1 ? 430 : Math.round(430 / ratio);
-  const canvasH = ratio >= 1 ? Math.round(430 * ratio) : 430;
+  const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
+  const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
   // Origin clamped non-negative (v0.5.2 used sceneX -6 on device; a negative
   // scene origin is a respring suspect). Bottom alignment is what makes
   // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
   // sceneX only shifts the canvas sideways, never the vertical overlap.
-  // v0.5.9: scene frame must stay inside the screen. Canvas is 430 wide but
-  // the device screen is 402; writing a 430-wide scene frame in host's
+  // v0.5.9: scene frame must stay inside the screen. Canvas is 414 wide but
+  // the device screen is 402; writing a 414-wide scene frame in host's
   // updateSettings is the respring suspect (log died right at the first
   // FBScene updateSettings hook call). Clamp frame width to the screen;
-  // canvas/bounds/scale stay 430, bottom alignment (overlap) unchanged.
+  // canvas/bounds/scale stay 414, bottom alignment (overlap) unchanged.
   const sceneW = Math.min(canvasW, sw);
   return { sw, sh, canvasW, canvasH, sceneW,
            sceneX: Math.max(0, Math.min(Math.round((sw - sceneW) / 2), sw - sceneW)),
@@ -194,7 +189,7 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
-  const kf = frame ? frame[2] / c.sw : 1;   // keyboard 430: display width = paneW
+  const kf = k;   // keyboard back to 414: same scale as canvas, shift = 0
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
   const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
@@ -272,7 +267,7 @@ function fitKeyboard(win, sync) {
   const [sw, sh] = screenSize();
   let wf = quiet(() => win.frame());
   if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
-  const k = keyboardGeometry().kf;  // keyboard 430: kf=paneW/screenW, width=paneW
+  const k = keyboardGeometry().kf;  // keyboard 414: kf = k = paneW/414
   const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
   const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
