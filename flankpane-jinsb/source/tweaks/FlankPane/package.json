@@ -4,7 +4,7 @@
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "0.4.8",
+ "version": "0.4.9",
  "prefs": [
   {
    "key": "bundleId",
@@ -78,6 +78,12 @@
   {
    "key": "debugTriggerArea",
    "title": "调试显示触发区",
+   "kind": "switch",
+   "default": false
+  },
+  {
+   "key": "edgeDebug",
+   "title": "四边区域调试",
    "kind": "switch",
    "default": false
   },

@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.8) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.9) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.8";
+const VERSION = "0.4.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -499,6 +499,18 @@ function paintTrigger() {
   quiet(() => ui.trigger.layer().setBorderWidth_(debug ? 1 : 0));
   quiet(() => ui.trigger.layer().call("setBorderColor:", color("systemBlueColor").CGColor()));
 }
+// Native EdgeDebug ("四边区域调试", separate from DebugTriggerArea): top/left
+// bands systemGreen 0.20, bottom/right systemRed 0.20, corners systemOrange
+// 0.20 (FPHost.m edgePreview/corner paint); clear when off, gestures either way.
+function paintEdges() {
+  if (!ui || !ui.edges) return;
+  const debug = pref("edgeDebug") === true;
+  const paint = (view, name) => view.setBackgroundColor_(debug
+    ? color(name).colorWithAlphaComponent_(0.20) : color("clearColor"));
+  paint(ui.edges.top, "systemGreenColor"); paint(ui.edges.left, "systemGreenColor");
+  paint(ui.edges.bottom, "systemRedColor"); paint(ui.edges.right, "systemRedColor");
+  ui.corners.forEach(c => paint(c, "systemOrangeColor"));
+}
 function layoutTrigger() {
   if (!ui) return;
   const [sw, sh] = screenSize();
@@ -508,7 +520,7 @@ function layoutTrigger() {
     ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
   ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
   ui.trigger.setHidden_(pref("trigger") === false);
-  paintTrigger();
+  paintTrigger(); paintEdges();
 }
 function layout() {
   if (!ui || !frame) return;
