@@ -1,1 +1,5 @@
-{"description": "FlankPane 浮窗源（iOS 27）。", "name": "FlankPane"}
+{
+ "description": "FlankPane 浮窗源（iOS 27）。",
+ "name": "FlankPane",
+ "icon": "icon.png"
+}
