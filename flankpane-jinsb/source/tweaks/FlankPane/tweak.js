@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.10";
+const VERSION = "1.6.11";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -672,15 +672,27 @@ function host(bid, scene) {
     // iOS 16). 1pt toggle = two real transactions, final frame
     // exact + display override re-derived, forcing QQ to recompute
     // against the canvas height. After opening motion, pre-keyboard.
-    if (hh.bid === "com.tencent.mqq") {
-      log("FlankPane: QQ black-bottom relayout toggle");
-      forceSceneRelayout(true);
-    }
+    if (hh.bid === "com.tencent.mqq") qqRelayout(hh, 0.68);
   } }); // after .58s opening: reassert mid-animation stutters
+  // QQ black bottom is racy (Perez: sometimes normal, sometimes
+  // black): one toggle at .68s lands before QQ finishes its own
+  // layout on slow/cold starts, and QQ then re-lays-out short.
+  // Retry the 1pt toggle at increasing delays so at least one
+  // lands after QQ settles; skip while keyboard is up (a scene
+  // resize then can drop the computed input lift, v1.3.5 lesson).
+  if (hh.bid === "com.tencent.mqq") {
+    [1.3, 2.2, 3.5].forEach(t => after(t, () => qqRelayout(hh, t)));
+  }
   if (pendingNotifResponse && pendingNotifResponse.bid === bid)
     after(0.65, () => { try { submitNotifResponse(); }
                         catch (e) { log("FlankPane notif submit:", String(e)); } });
   return true;
+}
+function qqRelayout(h, delay) {
+  if (hosted !== h || h.bid !== "com.tencent.mqq") return;
+  if (keyFrameH) { log("FlankPane: QQ black-bottom relayout skipped (keyboard up) at", delay); return; }
+  log("FlankPane: QQ black-bottom relayout toggle at", delay);
+  forceSceneRelayout(true);
 }
 function reveal(h, waited) {          // black until first frame; contentState 2 = ready
   if (h !== hosted || !h.view) return;
