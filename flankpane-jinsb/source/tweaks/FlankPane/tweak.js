@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.2.3";
+const VERSION = "1.2.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -591,7 +591,7 @@ function clearLayerAnims(view, keys) {
 function animatePaneIn() {
   if (!ui) return;
   paneClosing = false;
-  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity", "fp.shift"]);
+  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
   ui.pane.setAlpha_(1);
   const token = ++paneAnimToken;
   layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
@@ -1669,19 +1669,24 @@ function applyKeyboardShift() {
   quiet(() => hosted.view.setCenter_([frame[2] / 2, frame[3] / 2 - geo.shift]));
   // Sync with the keyboard slide (Perez): native animates the whole
   // viewport layout with the keyboard duration/curve. Model centre is
-  // already at the target; a layer-only presentation offset on the pane
-  // travels delta -> 0 over the same duration/curve, so the chat box and
-  // keyboard move together instead of the shift jumping first. Same
-  // layer-only CABasicAnimation mechanism as the 0.7.9 pane motion --
-  // no beginAnimations/CASpring, layout() is never wrapped.
-  if (ui && ui.pane && Math.abs(delta) >= 0.5) {
+  // already at the target; a layer-only presentation offset on the
+  // HOSTED content (never ui.pane -- v1.2.3 put fp.shift on the pane
+  // itself, so the whole floating window visibly travelled up with the
+  // keyboard) travels delta -> 0 over the same duration/curve, so the
+  // chat box and keyboard move together instead of the shift jumping
+  // first. The pane frame/centre never moves for the keyboard; only
+  // the hosted view inside it shifts, clipped by the pane, and the
+  // keyboard stays fitted flush with the pane bottom. Same layer-only
+  // CABasicAnimation mechanism as the 0.7.9 pane motion -- no
+  // beginAnimations/CASpring, layout() is never wrapped.
+  if (Math.abs(delta) >= 0.5) {
     const dur = lastKeyTiming.duration > 0.05 && lastKeyTiming.duration <= 1
       ? lastKeyTiming.duration : 0.25;
-    const token = ++shiftAnimToken;
-    layerAnim(ui.pane, "fp.shift", "transform.translation.y", delta, 0,
+    const token = ++shiftAnimToken, view = hosted.view;
+    layerAnim(view, "fp.shift", "transform.translation.y", delta, 0,
               dur, lastKeyTiming.curve);
-    after(dur + 0.05, () => { if (token === shiftAnimToken && ui)
-      clearLayerAnims(ui.pane, ["fp.shift"]); });
+    after(dur + 0.05, () => { if (token === shiftAnimToken)
+      clearLayerAnims(view, ["fp.shift"]); });
     log("FlankPane: keyboard shift sync", Math.round(delta), "-> 0 over",
         dur.toFixed(2) + "s curve", lastKeyTiming.curve);
   }
