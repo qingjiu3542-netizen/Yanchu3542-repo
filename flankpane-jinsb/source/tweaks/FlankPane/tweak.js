@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.3";
+const VERSION = "1.3.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -273,7 +273,7 @@ function applyDisplayOverride(copy, current) {
   // bounds) is not what PullOver writes, and WeChat's input bar did
   // not lift against it -- restore the original while typing, derive
   // again back in 9:16.
-  if (keyboardFull) { restoreDisplay(copy); return; }
+  if (keyboardFull) { restoreDisplay(copy, false); return; }
   const original = quiet(() => current.displayConfiguration());
   // Native derives from UIScreen.mainScreen (systemHostMode), not from
   // the scene's own (possibly already-derived) configuration.
@@ -290,10 +290,26 @@ function applyDisplayOverride(copy, current) {
     log("FlankPane: display override bounds", c.canvasW + "x" + c.canvasH,
         "(mainScreen-derived, native keyboard reference)"); }
 }
-function restoreDisplay(copy) {
-  if (!origDisplay || !has(copy, "setDisplayConfiguration:")) return;
-  copy.call("setDisplayConfiguration:", origDisplay);
-  origDisplay = null; displayOverrideLogged = false;
+function restoreDisplay(copy, final) {
+  if (!has(copy, "setDisplayConfiguration:")) return;
+  // v1.3.4 root cause of full-screen misalignment: typing restored the
+  // original display and then FORGOT it (origDisplay=null). When the
+  // system later wrote the derived 9:16 displayConfiguration back
+  // (keyboard presentation does), restoreDisplay had nothing to write,
+  // so the app kept laying out against 402x714 display bounds inside a
+  // 402x874 frame -- Douyin's video crushed, comment sheet misplaced,
+  // and forceSceneRelayout re-sent the same derived bounds. Keep the
+  // original for the whole host; only handback (final) forgets it.
+  // Fallback: mainScreen's own configuration is the full-screen one.
+  let original = origDisplay;
+  if (!original) {
+    const main = quiet(() => cls("UIScreen").mainScreen());
+    original = main && has(main, "displayConfiguration")
+      ? quiet(() => main.displayConfiguration()) : null;
+  }
+  if (!original) return;
+  copy.call("setDisplayConfiguration:", original);
+  if (final) { origDisplay = null; displayOverrideLogged = false; }
   log("FlankPane: display configuration restored");
 }
 // Native owned-scene check (FPHostBackground/FPDemand399): foreground
@@ -335,7 +351,7 @@ function setForeground(scene, value, quietLog) {
     // native running state, else switcher-paused scenes look "ours".
     if (frameOk && (value
         ? curFg === true && !st.bg && !curOccluded && !st.reasons &&
-          displayBoundsOk(current) && !(keyboardFull && origDisplay)
+          displayBoundsOk(current)
         : curFg === false)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "bg", st.bg,
@@ -353,7 +369,7 @@ function setForeground(scene, value, quietLog) {
     // Never write backgrounded/occluded state ourselves -- the v0.6.2
     // true-background minimize did that and the phone rebooted (Perez).
     if (has(settings, "setFrame:")) settings.setFrame_(target);
-    if (value) applyDisplayOverride(settings, current); else restoreDisplay(settings);
+    if (value) applyDisplayOverride(settings, current); else restoreDisplay(settings, true);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
@@ -862,7 +878,25 @@ function layout() {
   const sig = frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
               "|" + (keyboardFull ? "typing" : "9:16") + "|" +
               (hosted ? hosted.bid : "");
-  if (sig === lastLayoutSig) return;
+  if (sig === lastLayoutSig) {
+    // The system can reset the presentation view's bounds/centre after
+    // a scene-shape change (typing full screen) without any of our
+    // inputs changing; the signature alone then blocks the correction
+    // forever and the page stays misaligned. Verify actual geometry
+    // when readable and fall through only on real drift.
+    if (!hosted || !hosted.view) return;
+    const b = has(hosted.view, "bounds") ? quiet(() => hosted.view.bounds()) : null;
+    const c = has(hosted.view, "center") ? quiet(() => hosted.view.center()) : null;
+    const bOk = !Array.isArray(b) ||
+      (Math.round(b[2]) === geo0.canvasW && Math.round(b[3]) === geo0.canvasH);
+    const cOk = !Array.isArray(c) ||
+      (Math.abs(c[0] - frame[2] / 2) < 1 && Math.abs(c[1] - frame[3] / 2) < 1);
+    if (bOk && cOk) return;
+    log("FlankPane: hosted geometry drifted bounds",
+        Array.isArray(b) ? b.map(n => Math.round(n)).join(",") : "?",
+        "centre", Array.isArray(c) ? c.map(n => Math.round(n)).join(",") : "?",
+        "-> relayout canvas", geo0.canvasW + "x" + geo0.canvasH);
+  }
   lastLayoutSig = sig;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
@@ -1274,7 +1308,7 @@ function interceptSettings(self, settings) {
   // fg+frame alone is not ours: switcher/app-switch pauses via
   // backgrounded/deactivationReasons while keeping fg and frame.
   if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons &&
-      displayBoundsOk(settings) && !(keyboardFull && origDisplay))
+      displayBoundsOk(settings))
     return null; // ours, native running state + written reference
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
