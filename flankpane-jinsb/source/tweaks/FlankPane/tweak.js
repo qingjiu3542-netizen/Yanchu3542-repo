@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.9";
+const VERSION = "1.6.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -64,7 +64,7 @@ let pendingBid = null, unhosting = false; // open/teardown re-entry guards (resp
 let lastKeyTiming = { duration: 0.25, curve: 7 }; // system keyboard timing, native-style
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
-let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
+let sidebarRows = [], sidebarRowFrames = [], sidebarDisabled = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let paneClosing = false;               // minimize animation in flight: keep-alive must not re-show
 let paneAnimating = false;             // open/close motion in flight: defer non-essential main-thread work
@@ -1119,9 +1119,13 @@ function togglePin(bid) {
   if (sidebarShown) showSidebar();   // refresh order + pin dot in place
   if (appPanelShown) showAppPanel(appSearchText);
 }
-function sidebarApps() {
+// Sidebar layout (Perez photo): recent apps on top (2 when pinned apps
+// exist), a separator line, then pinned apps below. The app currently
+// open full screen stays visible but greyed and unpickable until the
+// user leaves it -- it is no longer filtered out of the rail.
+function sidebarSections() {
   const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
-  const pinned = pinnedApps();
+  const pinned = [...new Set(pinnedApps())];
   const recents = String(pref("recents") || "").split(",").map(s => s.trim()).filter(Boolean);
   const extra = [];
   safe("switcher recents", () => each(
@@ -1143,10 +1147,13 @@ function sidebarApps() {
       if (extra.length) break;
     }
   });
-  const list = [...new Set([...pinned, ...recents, ...extra])]
-    .filter(bid => bid && bid !== frontApp).slice(0, count);
-  return list.slice(0, 8);
+  const recentAll = [...new Set([...recents, ...extra])]
+    .filter(bid => bid && !pinned.includes(bid));
+  const recent = recentAll.slice(0, pinned.length ? Math.min(2, count) : count);
+  const fixed = pinned.slice(0, Math.max(0, count - recent.length));
+  return { recent, fixed, bids: [...recent, ...fixed] };
 }
+function sidebarApps() { return sidebarSections().bids; }
 
 // ---- in-sidebar settings (gear) ----
 const SETTING_ROWS = [
@@ -1398,12 +1405,14 @@ function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); 
 // auto-hide. Springs in from tucked +80 over .42s.
 function showSidebar() {
   if (!build()) return;
-  const bids = sidebarApps();
+  const sections = sidebarSections(), bids = sections.bids;
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
-  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 124; // + gear + four-grid rows
+  const sepExtra = (sections.recent.length && sections.fixed.length) ? 17 : 0;
+  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 124 + sepExtra; // + gear + four-grid rows
   const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
+  sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
   // System Liquid Glass like App Library (UIGlassEffect clear style 1,
   // interactive, capsule radius 32 = rail width/2): guarded probe, any
@@ -1430,8 +1439,16 @@ function showSidebar() {
   } else {
     ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
   }
+  if (sepExtra) {   // separator between recent (top) and pinned (below)
+    const sep = cls("UIView").alloc().initWithFrame_(
+      [14, 10 + sections.recent.length * 60 - 5, 36, 1]);
+    sep.setBackgroundColor_(color("labelColor").colorWithAlphaComponent_(0.28));
+    sep.setUserInteractionEnabled_(false);
+    ui.sidebar.addSubview_(sep);
+  }
   bids.forEach((bid, i) => {
-    const row = cls("UIView").alloc().initWithFrame_([10, 10 + i * 60, 44, 44]);
+    const rowY = 10 + i * 60 + (sepExtra && i >= sections.recent.length ? sepExtra : 0);
+    const row = cls("UIView").alloc().initWithFrame_([10, rowY, 44, 44]);
     row.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.60));
     row.layer().setCornerRadius_(13);
     // no layer border color (resident crash); plain rounded icon row
@@ -1442,6 +1459,13 @@ function showSidebar() {
     icon.setContentMode_(2);           // aspect fill, like native
     icon.setUserInteractionEnabled_(false);
     row.addSubview_(icon);
+    if (sidebarDisabled[i]) {   // current full-screen app: grey, unpickable
+      const grey = cls("UIView").alloc().initWithFrame_([0, 0, 44, 44]);
+      grey.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.55));
+      grey.setUserInteractionEnabled_(false);
+      row.addSubview_(grey);
+      row.setAlpha_(0.45);
+    }
     if (pinnedApps().includes(bid)) {   // pin dot, bottom-right of icon
       const dot = cls("UIView").alloc().initWithFrame_([32, 32, 10, 10]);
       dot.setBackgroundColor_(color("systemBlueColor"));
@@ -1451,13 +1475,13 @@ function showSidebar() {
     }
     ui.sidebar.addSubview_(row);
     sidebarRows.push(row);
-    sidebarRowFrames.push([railX + 10, railY + 10 + i * 60, 44, 44]);
+    sidebarRowFrames.push([railX + 10, railY + rowY, 44, 44]);
     gesture("UITapGestureRecognizer", "fp-pick-" + i, row);
     const hold = gesture("UILongPressGestureRecognizer", "fp-pin-" + i, row);
     quiet(() => hold.setMinimumPressDuration_(0.45));
   });
   // Gear row at rail bottom: opens the in-sidebar settings panel.
-  const gear = cls("UIView").alloc().initWithFrame_([10, 10 + bids.length * 60, 44, 44]);
+  const gear = cls("UIView").alloc().initWithFrame_([10, 10 + bids.length * 60 + sepExtra, 44, 44]);
   gear.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
   gear.layer().setCornerRadius_(22);
   gear.setClipsToBounds_(true);
@@ -1474,7 +1498,7 @@ function showSidebar() {
   gesture("UITapGestureRecognizer", "fp-settings", gear);
   // Four-grid row at the very bottom (photo): opens the app panel
   // (search / recent / all apps); tap opens pane, long-press pins.
-  const grid = cls("UIView").alloc().initWithFrame_([10, 70 + bids.length * 60, 44, 44]);
+  const grid = cls("UIView").alloc().initWithFrame_([10, 70 + bids.length * 60 + sepExtra, 44, 44]);
   grid.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
   grid.layer().setCornerRadius_(22);
   grid.setClipsToBounds_(true);
@@ -1541,7 +1565,10 @@ function showSidebar() {
     ui.window.bringSubviewToFront_(ui.sidebar);
     log("FlankPane: sidebar settled x", railX, "right margin 8");
   } });
-  log("FlankPane: sidebar shown", bids.join(","));
+  log("FlankPane: sidebar shown recent", sections.recent.join(",") || "-",
+      "fixed", sections.fixed.join(",") || "-",
+      sepExtra ? "separator" : "no-separator",
+      frontApp && bids.includes(frontApp) ? "current-fullscreen-disabled " + frontApp : "");
 }
 function highlightSidebarAt(point) {
   let hit = -1;
@@ -1549,11 +1576,12 @@ function highlightSidebarAt(point) {
     if (point[0] >= f[0] && point[0] < f[0] + f[2] &&
         point[1] >= f[1] && point[1] < f[1] + f[3]) hit = i;
   });
+  if (hit >= 0 && sidebarDisabled[hit]) hit = -1;   // grey current app: no drag-select
   sidebarRows.forEach((row, i) => safe("rail highlight", () => {
     // Highlight without layer border color: scale + alpha only.
     const sc = i === hit ? 1.14 : 1;
     row.setTransform_([sc, 0, 0, sc, 0, 0]);
-    row.setAlpha_(hit < 0 || i === hit ? 1 : 0.55);
+    row.setAlpha_(sidebarDisabled[i] ? 0.45 : (hit < 0 || i === hit ? 1 : 0.55));
   }));
   return hit;
 }
@@ -1731,6 +1759,10 @@ function gestured(name, g) {
   }
   else if (name.indexOf("fp-pick-") === 0) {
     const idx = Number(name.slice(8)), bid = sidebarBids[idx], r = sidebarRowFrames[idx];
+    if (bid && bid === frontApp) {
+      log("FlankPane: sidebar pick ignored,", bid, "is current full-screen app (grey, disabled)");
+      return;
+    }
     hideSidebar();
     if (bid) openPane(bid, r);
   } else onPan(g, name);
