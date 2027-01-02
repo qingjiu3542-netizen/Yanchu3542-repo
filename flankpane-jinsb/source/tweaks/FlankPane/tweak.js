@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.9";
+const VERSION = "1.0.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -242,8 +242,18 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // duplicate will/did handling.
 function canvasGeometry() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
-  const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
+  // Native FPFixedCanvas (FPPresentation.h): preserve the NATIVE short
+  // edge, relayout the long edge; FPUnified414Allowed only permits the
+  // 414x736 canvas when the display short edge is >=414. JS forced 414
+  // on Perez's 402-wide iPhone: canvas/display bounds wider than the
+  // physical keyboard (402), so the system never docked the keyboard
+  // to the derived reference (v0.9.2-v0.9.9 logs, resident included).
+  // Source-faithful on this device: canvas 402x714, bounds = canvas,
+  // keyboard width == canvas width. Long edge floored (native system
+  // host: target.size.height = floor(height)).
+  const shortEdge = Math.min(sw, sh);
+  const canvasW = ratio >= 1 ? shortEdge : Math.floor(shortEdge / ratio);
+  const canvasH = ratio >= 1 ? Math.floor(shortEdge * ratio) : shortEdge;
   // Native frame origin is (0,0) (FPNativeFrame, FP388FixedTarget x/y==0):
   // the derived display bounds and the scene frame share one coordinate
   // reference, which is what lets the system dock the keyboard to the
@@ -261,10 +271,10 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
-  const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
+  const kf = k;  // native/PullOver: keyboard layer SAME scale as host view
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // fallback both modes: resident log v0.9.7 (jinsb 2.6.0 STAY) shift 7 still covered, system did not dock to derived canvas
+  const shift = 0; // native inputAvoidanceDisabled: no host shift, app lifts its own input
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -301,6 +311,18 @@ function restoreDisplay(copy) {
 // alone is not running -- backgrounded or any deactivationReasons bit
 // (switcher/app-switch sets these) pauses the hosted app even with
 // fg=true and the right frame. Read all four, guarded.
+function displayBoundsOk(settings) {
+  // Native FPUnified414Owned: ownership requires the written reference
+  // (display bounds == canvas), not just fg/frame. If the system restores
+  // the full-screen displayConfiguration, keyboard docking is lost even
+  // though fg/frame look ours -- treat as drift and rewrite.
+  const dc = has(settings, "displayConfiguration")
+    ? quiet(() => settings.displayConfiguration()) : null;
+  const b = dc && has(dc, "bounds") ? quiet(() => dc.bounds()) : null;
+  if (!Array.isArray(b)) return true; // unreadable: don't fight the system
+  const c = canvasGeometry();
+  return Math.round(b[2]) === c.canvasW && Math.round(b[3]) === c.canvasH;
+}
 function settingsState(settings) {
   const reasons = has(settings, "deactivationReasons")
     ? Number(quiet(() => settings.deactivationReasons())) : 0;
@@ -323,7 +345,8 @@ function setForeground(scene, value, quietLog) {
     // Handback (value=false) only needs fg/frame; hosted needs the full
     // native running state, else switcher-paused scenes look "ours".
     if (frameOk && (value
-        ? curFg === true && !st.bg && !curOccluded && !st.reasons
+        ? curFg === true && !st.bg && !curOccluded && !st.reasons &&
+          displayBoundsOk(current)
         : curFg === false)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "bg", st.bg,
@@ -475,12 +498,16 @@ function host(bid, scene) {
   if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
   log("FlankPane: host begin", bid);
   const forward = !(has(scene.settings(), "isForeground") && scene.settings().isForeground());
-  if (forward) { log("FlankPane: host step setForeground", sceneTargetFrame().join(",")); setForeground(scene, true); log("FlankPane: host step foreground done"); }
-  // Unique presenter identifier every time: reusing a live name ends SpringBoard.
+  // Native order (FPSceneAdapter): FPPrepareSystemHost creates the
+  // presenter BEFORE the settings transaction, FPActivatePreparedPresenter
+  // activates only after initial settings are accepted. JS used to write
+  // settings first, then create+activate -- the presenter/keyboard scene
+  // association was established against the old display reference.
   const presenter = quiet(() => scene.uiPresentationManager()
     .call("createPresenterWithIdentifier:", "com.yanchu.flankpane." + ++made));
-  log("FlankPane: host step presenter", presenter ? "created" : "none");
-  if (!presenter) { if (forward) setForeground(scene, false); return false; }
+  log("FlankPane: host step presenter", presenter ? "created (prepared)" : "none");
+  if (!presenter) return false;
+  if (forward) { log("FlankPane: host step setForeground", sceneTargetFrame().join(",")); setForeground(scene, true); log("FlankPane: host step foreground done"); }
   hosted = { bid, scene, presenter, forward, view: null, keyboard: null };
   if (!safe("presenter activate", () => { presenter.activate(); return true; })) {
     unhost(); return false;
@@ -1199,8 +1226,9 @@ function interceptSettings(self, settings) {
   const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
   // fg+frame alone is not ours: switcher/app-switch pauses via
   // backgrounded/deactivationReasons while keeping fg and frame.
-  if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons)
-    return null; // ours, native running state
+  if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons &&
+      displayBoundsOk(settings))
+    return null; // ours, native running state + written reference
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
   // Any failure while mutating the copy: drop it, orig runs with the
@@ -1952,4 +1980,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard lock + fallback avoidance shift (resident takeover disproven by v0.9.7 log)" + ")");
+    "keyboard native canvas: short edge = display short edge, kf=k, shift 0, system docks" + ")");
