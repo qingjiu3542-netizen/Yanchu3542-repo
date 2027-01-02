@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.8";
+const VERSION = "1.5.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -959,6 +959,13 @@ function build() {
   ui.settingsPanel.layer().setCornerRadius_(24);
   ui.settingsPanel.setHidden_(true);
   win.addSubview_(ui.settingsPanel);
+  // App panel (four-grid at rail bottom): search / recent / all apps grid.
+  ui.appPanel = cls("UIView").alloc().initWithFrame_([0, 0, 320, 600]);
+  ui.appPanel.setBackgroundColor_(color("systemBackgroundColor").colorWithAlphaComponent_(0.97));
+  ui.appPanel.setClipsToBounds_(true);
+  ui.appPanel.layer().setCornerRadius_(24);
+  ui.appPanel.setHidden_(true);
+  win.addSubview_(ui.appPanel);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
   // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42
@@ -1110,6 +1117,7 @@ function togglePin(bid) {
   if (typeof setPref === "function") setPref("apps", pinned.join(","));
   log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "(long-press icon; no bundle ID needed)");
   if (sidebarShown) showSidebar();   // refresh order + pin dot in place
+  if (appPanelShown) showAppPanel(appSearchText);
 }
 function sidebarApps() {
   const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
@@ -1243,8 +1251,128 @@ function hideSettingsPanel() {
   settingsShown = false;
   if (ui && ui.settingsPanel) ui.settingsPanel.setHidden_(true);
 }
+
+// ---- app panel (four-grid) ----
+let appPanelShown = false, appPanelBids = [], appSearchText = "", appSearchField = null, appSearchToken = 0;
+function allApps() {
+  const found = new Map();
+  const add = (bid, name) => {
+    bid = String(bid || "");
+    if (!bid || bid.indexOf("com.apple.springboard") >= 0 || found.has(bid)) return;
+    found.set(bid, String(name || bid));
+  };
+  safe("all apps SB", () => {
+    const ctrl = cls("SBApplicationController").sharedInstance();
+    for (const sel of ["allApplications", "_allApplications", "allInstalledApplications"]) {
+      if (!has(ctrl, sel)) continue;
+      each(ctrl[sel](), a => add(has(a, "bundleIdentifier") && quiet(() => a.bundleIdentifier()),
+        has(a, "displayName") && quiet(() => a.displayName())));
+      if (found.size) break;
+    }
+  });
+  if (!found.size) safe("all apps LS", () => {
+    const ws = cls("LSApplicationWorkspace").call("defaultWorkspace");
+    each(ws.allApplications(), a => add(has(a, "bundleIdentifier") && quiet(() => a.bundleIdentifier()),
+      (has(a, "localizedName") && quiet(() => a.localizedName())) ||
+      (has(a, "itemName") && quiet(() => a.itemName()))));
+  });
+  // Fallback: pinned/recents/running are always listable.
+  [...pinnedApps(), ...String(pref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null));
+  return [...found.entries()].map(([bid, name]) => ({ bid, name: name === bid ? appName(bid) : name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+function appCell(parent, bid, x, y, idx) {
+  const cell = cls("UIView").alloc().initWithFrame_([x, y, 68, 84]);
+  const icon = cls("UIImageView").alloc().initWithFrame_([8, 2, 52, 52]);
+  const img = iconOf(bid);
+  if (img) icon.setImage_(img);
+  icon.setContentMode_(2);
+  icon.setClipsToBounds_(true);
+  icon.layer().setCornerRadius_(12);
+  icon.setUserInteractionEnabled_(false);
+  cell.addSubview_(icon);
+  if (pinnedApps().includes(bid)) {
+    const dot = cls("UIView").alloc().initWithFrame_([50, 44, 10, 10]);
+    dot.setBackgroundColor_(color("systemBlueColor"));
+    dot.layer().setCornerRadius_(5);
+    dot.setUserInteractionEnabled_(false);
+    cell.addSubview_(dot);
+  }
+  const name = settingLabel(appName(bid), [0, 56, 68, 26], 11, 1);
+  quiet(() => name.setNumberOfLines_(2));
+  cell.addSubview_(name);
+  parent.addSubview_(cell);
+  gesture("UITapGestureRecognizer", "fp-app-" + idx, cell);
+  const hold = gesture("UILongPressGestureRecognizer", "fp-apppin-" + idx, cell);
+  quiet(() => hold.setMinimumPressDuration_(0.45));
+}
+function showAppPanel(query) {
+  if (!build()) return;
+  appSearchText = String(query || "");
+  const [sw, sh] = screenSize();
+  const w = Math.min(320, sw - 96), h = Math.round(sh * 0.74);
+  const px = Math.max(8, sw - 64 - 8 - w - 12), py = Math.round((sh - h) / 2);
+  each(ui.appPanel.subviews(), sub => sub.removeFromSuperview());
+  ui.appPanel.addSubview_(settingLabel("应用", [16, 12, 120, 28], 18, 0));
+  ui.appPanel.addSubview_(settingButton("关闭", [w - 68, 10, 52, 32], "fp-apps-close"));
+  appSearchField = cls("UITextField").alloc().initWithFrame_([16, 48, w - 32, 36]);
+  quiet(() => appSearchField.setPlaceholder_("搜索应用"));
+  quiet(() => appSearchField.setText_(appSearchText));
+  quiet(() => appSearchField.setBorderStyle_(3));   // rounded rect
+  quiet(() => appSearchField.setAutocorrectionType_(1));
+  ui.appPanel.addSubview_(appSearchField);
+  const scroll = cls("UIScrollView").alloc().initWithFrame_([0, 92, w, h - 92]);
+  ui.appPanel.addSubview_(scroll);
+  const q = appSearchText.trim().toLowerCase();
+  const all = allApps().filter(a => !q || a.name.toLowerCase().includes(q) ||
+    a.bid.toLowerCase().includes(q));
+  appPanelBids = [];
+  let y = 8;
+  const section = (title, list) => {
+    if (!list.length) return;
+    scroll.addSubview_(settingLabel(title, [16, y, 160, 24], 14, 0));
+    y += 28;
+    list.forEach((a, i) => {
+      const idx = appPanelBids.length;
+      appPanelBids.push(a.bid);
+      appCell(scroll, a.bid, 12 + (i % 4) * 72, y + Math.floor(i / 4) * 88, idx);
+    });
+    y += Math.ceil(list.length / 4) * 88 + 10;
+  };
+  if (!q) {
+    const recentIds = [...new Set([...pinnedApps(),
+      ...String(pref("recents") || "").split(",").map(x => x.trim()).filter(Boolean)])].slice(0, 8);
+    section("最近 / 固定", recentIds.map(bid => ({ bid, name: appName(bid) })));
+  }
+  section(q ? "搜索结果" : "全部应用", all);
+  if (!all.length) scroll.addSubview_(settingLabel("没有找到应用", [16, y + 8, 160, 24], 14, 0));
+  quiet(() => scroll.setContentSize_([w, y + 16]));
+  ui.appPanel.setTransform_([1, 0, 0, 1, 0, 0]);
+  ui.appPanel.setFrame_([px, py, w, h]);
+  ui.window.bringSubviewToFront_(ui.appPanel);
+  ui.appPanel.setHidden_(false);
+  ui.window.setHidden_(false);
+  appPanelShown = true;
+  log("FlankPane: app panel shown (four-grid) apps", all.length, q ? "search " + q : "recent+all");
+  // Search without a delegate (pump-safe): poll the field while shown.
+  const token = ++appSearchToken;
+  const poll = () => {
+    if (token !== appSearchToken || !appPanelShown) return;
+    const text = String(quiet(() => appSearchField.text()) || "");
+    if (text !== appSearchText) { showAppPanel(text); return; }
+    after(0.35, poll);
+  };
+  after(0.35, poll);
+}
+function hideAppPanel() {
+  appPanelShown = false;
+  appSearchToken++;
+  if (ui && ui.appPanel) ui.appPanel.setHidden_(true);
+  quiet(() => appSearchField && appSearchField.resignFirstResponder());
+}
 function hideSidebar() {
   hideSettingsPanel();
+  hideAppPanel();
   if (sidebarShown) log("FlankPane: sidebar hidden (tap outside / parked)");
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
@@ -1272,7 +1400,7 @@ function showSidebar() {
   if (!build()) return;
   const bids = sidebarApps();
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
-  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 64; // + gear row
+  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 124; // + gear + four-grid rows
   const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
@@ -1344,6 +1472,31 @@ function showSidebar() {
   } else gear.addSubview_(settingLabel("设置", [2, 12, 40, 20], 13, 1));
   ui.sidebar.addSubview_(gear);
   gesture("UITapGestureRecognizer", "fp-settings", gear);
+  // Four-grid row at the very bottom (photo): opens the app panel
+  // (search / recent / all apps); tap opens pane, long-press pins.
+  const grid = cls("UIView").alloc().initWithFrame_([10, 70 + bids.length * 60, 44, 44]);
+  grid.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
+  grid.layer().setCornerRadius_(22);
+  grid.setClipsToBounds_(true);
+  const gridImg = quiet(() => cls("UIImage").call("systemImageNamed:", "square.grid.2x2.fill"));
+  if (gridImg) {
+    const gi2 = cls("UIImageView").alloc().initWithFrame_([10, 10, 24, 24]);
+    gi2.setImage_(gridImg);
+    quiet(() => gi2.setTintColor_(color("labelColor")));
+    gi2.setContentMode_(1);
+    gi2.setUserInteractionEnabled_(false);
+    grid.addSubview_(gi2);
+  } else {
+    [[9,9],[24,9],[9,24],[24,24]].forEach(pt => {
+      const sq = cls("UIView").alloc().initWithFrame_([pt[0], pt[1], 11, 11]);
+      sq.setBackgroundColor_(color("labelColor"));
+      sq.layer().setCornerRadius_(3);
+      sq.setUserInteractionEnabled_(false);
+      grid.addSubview_(sq);
+    });
+  }
+  ui.sidebar.addSubview_(grid);
+  gesture("UITapGestureRecognizer", "fp-apps", grid);
   // Frame is only well-defined with an identity transform (UIKit docs);
   // reset any tucked tx left by a previous hide before positioning, so
   // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
@@ -1550,7 +1703,18 @@ function gestured(name, g) {
   if (name === "fp-notif-pull") onNotifPull(g);
   else if (name === "fp-notif-tap") onNotifTap();
   else if (name === "fp-backdrop") hideSidebar();
-  else if (name === "fp-settings") { if (settingsShown) hideSettingsPanel(); else showSettingsPanel(); }
+  else if (name === "fp-apps") { if (appPanelShown) hideAppPanel(); else { hideSettingsPanel(); showAppPanel(""); } }
+  else if (name === "fp-apps-close") hideAppPanel();
+  else if (name.indexOf("fp-apppin-") === 0) {
+    if (Number(quiet(() => g.state())) === 1)
+      togglePin(appPanelBids[Number(name.slice(10))]);
+  }
+  else if (name.indexOf("fp-app-") === 0) {
+    const bid = appPanelBids[Number(name.slice(7))];
+    hideSidebar();
+    if (bid) openPane(bid, null);
+  }
+  else if (name === "fp-settings") { if (settingsShown) hideSettingsPanel(); else { hideAppPanel(); showSettingsPanel(); } }
   else if (name === "fp-set-close") hideSettingsPanel();
   else if (name.indexOf("fp-set-") === 0) {
     const parts = name.slice(7).split("-");
