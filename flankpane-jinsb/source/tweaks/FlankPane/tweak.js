@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.9.6) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.9.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,9 +40,16 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.9.6";
+const VERSION = "0.9.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
+// Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
+// and callback exist only when the script lives in SpringBoard. Require all
+// three: a false positive would drop the pump fallback clearance and cover
+// the input bar, while a false negative only keeps the proven pump shift.
+const RESIDENT = typeof newClass === "function" && typeof onPost === "function" &&
+                 typeof callback === "function";
+const MODE = RESIDENT ? "resident" : "pump";
 
 let enabled = true;
 let ui = null;                        // { window, scene, target, trigger, sidebar, pane, areaTop, areaBottom }
@@ -223,7 +230,12 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // derivation (native reference, harmless) and restore the v0.9.3
 // fallback avoidance: shift = keyH*(kf-k) + 64*k input-bar clearance
 // (~56pt on device), travelling via fp.shift sync, frozen across
-// layout switches, zero on down. Scene frame never changes for
+// layout switches. Resident (script in SpringBoard, like native
+// injection) is the exception Perez chose by upgrading jinsb: there the
+// derived display bounds are written from inside SpringBoard, so the
+// system docks the keyboard to the canvas and lifts the input itself --
+// shift is only the kf-k scale difference, no 64*k clearance.
+// Pump keeps the clearance; both zero on down. Scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
 // duplicate will/did handling.
@@ -251,7 +263,7 @@ function keyboardGeometry() {
   const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = keyFrameH ? keyFrameH * (kf - k) + 64 * k : 0; // v0.9.3 fallback clearance; derivation retained, system did not take over (v0.9.4 log)
+  const shift = keyFrameH ? keyFrameH * (kf - k) + (RESIDENT ? 0 : 64 * k) : 0; // resident: system takeover, scale diff only; pump: +64*k fallback (v0.9.4 log)
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -778,7 +790,7 @@ function layout() {
     hosted.view.setBounds_([0, 0, geo.canvasW, geo.canvasH]);
     // Fixed canvas + minimal shift: app lifts input, shift balances (above).
     if (geo.keyH !== lastAvoid) { lastAvoid = geo.keyH;
-      if (geo.keyH) log("FlankPane: keyboard avoid", hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
+      if (geo.keyH) log("FlankPane: keyboard avoid", MODE, hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
           "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
           "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
           "kbW", Math.round(geo.sw * geo.kf),
@@ -1685,7 +1697,7 @@ function logAvoid() {
   const geo = keyboardGeometry();
   if (geo.keyH === lastAvoid) return;
   lastAvoid = geo.keyH;
-  if (geo.keyH) log("FlankPane: keyboard avoid", hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
+  if (geo.keyH) log("FlankPane: keyboard avoid", MODE, hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
       "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
       "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
       "kbW", Math.round(geo.sw * geo.kf),
@@ -1913,5 +1925,6 @@ onSwitch(on => {
 after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
-    "(" + (typeof newClass === "function" ? "resident" : "pump") +
-    " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, keyboard lock — full function either way)");
+    "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
+    (RESIDENT ? "keyboard system takeover (derived canvas, shift = scale diff only)"
+              : "keyboard lock + fallback avoidance shift") + ")");
