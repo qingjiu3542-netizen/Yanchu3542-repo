@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.7";
+const VERSION = "1.6.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -641,15 +641,16 @@ function host(bid, scene) {
     context.call("setBackgroundColorWhileHosting:", color("clearColor"));
     view.call("setCurrentPresentationContext:", context);
   });
-  view.call("setAlpha:", 0);
+  // App's own launch image/animation (Perez): hosted view visible
+  // from the start so the scene's launch screen shows, no icon cover
+  // and no alpha-0 wait for first frame.
+  view.call("setAlpha:", 1);
   safe("hosted clip", () => {
     view.setClipsToBounds_(true);
     view.layer().setCornerRadius_(
       Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32)));
   });
   ui.pane.addSubview_(view);
-  if (ui.launchCover && quiet(() => ui.launchCover.isHidden()) !== true)
-    ui.pane.bringSubviewToFront_(ui.launchCover); // icon until first frame
   log("FlankPane: host step layout");
   lastLayoutSig = ""; layout(); raiseAreas();
   log("FlankPane: host step layout done");
@@ -675,8 +676,7 @@ function reveal(h, waited) {          // black until first frame; contentState 2
     after(0.05, () => reveal(h, waited + 0.05)); return; // 20Hz poll: 33Hz contentState churn competed with opening frames
   }
   h.view.call("setAlpha:", 1);
-  hideLaunchIcon(true);                // first frame: native .18s cover fade
-  log("FlankPane: launch icon hidden (first frame)", h.bid);
+  log("FlankPane: first frame revealed (app launch image, no icon cover)", h.bid);
 }
 function unhost() {
   if (unhosting) { log("FlankPane: unhost skipped (already tearing down)"); return; }
@@ -688,7 +688,6 @@ function unhost() {
     endKeyboard();                    // release lock once (PullOver)
     if (enabled) after(0.4, unfitKeyboard); else unfitKeyboard();
     hosted = null;                    // hooks re-entering during teardown see no host
-    hideLaunchIcon();
     if (h.view) safe("remove hosted view", () => h.view.removeFromSuperview());
     safe("presenter deactivate", () => h.presenter.deactivate());
     log("FlankPane: presenter deactivated", h.bid);
@@ -824,7 +823,7 @@ function animatePaneIn() {
   layerAnim(ui.pane, "fp.appear.scale", "transform.scale", g.scale, 1, 0.58, 8);
   layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", g.tx, 0, 0.58, 8);
   layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", g.ty, 0, 0.58, 8);
-  // Corner morph on the pane layer only: animating launchCover's
+  // Corner morph on the pane layer only: animating a cover's
   // cornerRadius too doubled the offscreen clip pass per frame; the
   // cover scales with the pane so its corners morph visually anyway.
   if (g.icon)
@@ -892,47 +891,6 @@ function applyNativeShadow() {
     ui.pane.layer().setShadowOffset_([0, 0]);
   });
 }
-// Native launch cover (FPHost beginLaunchLoading/requestLaunchResource):
-// systemBackground cover over the pane with the app icon 62x62 centred,
-// aspect-fit, no hit-testing, until the first frame reveals. JS previously
-// had NO placeholder at all -- pane background + alpha-0 hosted view --
-// which is why cold launch showed a blank pane with no icon.
-function layoutLaunchCover() {
-  if (!ui || !ui.launchCover || !frame) return;
-  ui.launchCover.setFrame_([0, 0, frame[2], frame[3]]);
-  ui.launchIcon.setFrame_([(frame[2] - 62) / 2, (frame[3] - 62) / 2, 62, 62]);
-}
-function showLaunchIcon(bid) {
-  if (!ui || !ui.launchCover) return;
-  const img = iconOf(bid);
-  if (img) ui.launchIcon.setImage_(img);
-  layoutLaunchCover();
-  launchCoverToken++;
-  clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
-  ui.launchCover.setAlpha_(1);
-  ui.launchCover.setHidden_(false);
-  ui.pane.bringSubviewToFront_(ui.launchCover);
-  log("FlankPane: launch icon shown for", bid, img ? "(62x62 centred)" : "(no icon image)");
-}
-let launchCoverToken = 0;
-function hideLaunchIcon(fade) {
-  if (!ui || !ui.launchCover) return;
-  const token = ++launchCoverToken;
-  if (!fade || quiet(() => ui.launchCover.isHidden()) === true) {
-    clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
-    ui.launchCover.setHidden_(true); ui.launchCover.setAlpha_(1); return;
-  }
-  // Native revealLaunchCover: cover alpha -> 0 over .18s
-  // (BeginFromCurrentState | AllowUserInteraction; 0 if Reduce Motion),
-  // then clearLaunchLoading removes it. Layer-only equivalent; the hosted
-  // app underneath is already alpha 1, so this is a pure crossfade.
-  layerAnim(ui.launchCover, "fp.launch.fade", "opacity", 1, 0, 0.18);
-  log("FlankPane: launch cover fade .18s (native reveal)");
-  after(0.2, () => { if (token === launchCoverToken && ui && ui.launchCover) {
-    clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
-    ui.launchCover.setHidden_(true); ui.launchCover.setAlpha_(1);
-  } });
-}
 function build() {
   if (ui) return true;
   const scene = windowScene();
@@ -961,22 +919,6 @@ function build() {
   applyNativeShadow();
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
-  // Launch cover inside the pane (native launchLoadingView): covers the
-  // blank alpha-0 hosted view during cold launch, icon centred 62x62.
-  ui.launchCover = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
-  ui.launchCover.setBackgroundColor_(color("systemBackgroundColor"));
-  ui.launchCover.setClipsToBounds_(true);
-  ui.launchCover.layer().setCornerRadius_(radius);
-  ui.launchCover.setUserInteractionEnabled_(false);
-  ui.launchIcon = cls("UIImageView").alloc().initWithFrame_([119, 169, 62, 62]);
-  ui.launchIcon.setContentMode_(1);       // aspect fit, native launch image
-  ui.launchIcon.setClipsToBounds_(true);
-  ui.launchIcon.layer().setCornerRadius_(13.64); // native icon clip 62 * 0.22
-  ui.launchIcon.setUserInteractionEnabled_(false);
-  ui.launchCover.addSubview_(ui.launchIcon);
-  ui.launchCover.setHidden_(true);
-  ui.pane.addSubview_(ui.launchCover);
-
   // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
   // Tap top or bottom = minimize (Perez: minimize is closing the pane;
@@ -1137,7 +1079,6 @@ function layout() {
   const [x, frameY, w, h] = frame, [sw] = screenSize();
   const y = frameY - geo0.lift;  // pane lifts so chat box flush kbTop; frame stays saved
   ui.pane.setFrame_([x, y, w, h]);
-  layoutLaunchCover();
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
     ui.areaTop.setFrame_([x + (w - aw) / 2, y, aw, ah]);
@@ -1262,7 +1203,6 @@ function applySettingSideEffects(key) {
   if (key === "cornerRadius" && ui.pane) {
     const r = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
     ui.pane.layer().setCornerRadius_(r);
-    if (ui.launchCover) ui.launchCover.layer().setCornerRadius_(r);
   }
   if ((key === "sidebarCount" || key === "sidebarOpacity" || key === "apps") && sidebarShown) {
     showSidebar();                       // refresh rail, then panel back on top
@@ -1379,105 +1319,133 @@ function visibleAppIds() {
     const model = mgr && ((has(mgr, "iconModel") && quiet(() => mgr.iconModel())) ||
                           (has(mgr, "model") && quiet(() => mgr.model())));
     if (!model) return;
+    // Merge EVERY icon-model route (v1.6.8): the first non-empty
+    // selector can be a partial page; leafIcons + folders + root/dock
+    // together cover home screen and App Library.
     for (const sel of ["leafIcons", "allLeafIcons", "visibleLeafIcons",
-                       "_leafIcons", "icons", "allIcons"]) {
-      if (!has(model, sel)) continue;
-      const before = ids.size;
-      addIcons(quiet(() => model[sel]()));
-      if (ids.size > before) break;
-    }
-    // Folder contents are desktop-visible too.
-    for (const sel of ["folderIcons", "allFolderIcons", "folders"]) {
-      if (!has(model, sel)) continue;
-      each(quiet(() => model[sel]()), folder => {
-        const lists = has(folder, "lists") && quiet(() => folder.lists());
-        each(lists, list => addIcons(has(list, "icons") &&
-          quiet(() => list.icons())));
-        addIcons(has(folder, "icons") && quiet(() => folder.icons()));
+                       "_leafIcons", "icons", "allIcons"])
+      if (has(model, sel)) addIcons(quiet(() => model[sel]()));
+    const walkFolder = (folder, depth) => {
+      if (!folder || depth > 4) return;
+      addIcon(folder);
+      const lists = has(folder, "lists") && quiet(() => folder.lists());
+      each(lists, list => {
+        addIcons(has(list, "icons") && quiet(() => list.icons()));
+        each(has(list, "icons") && quiet(() => list.icons()),
+             icon => walkFolder(icon, depth + 1));
       });
-    }
+      addIcons(has(folder, "icons") && quiet(() => folder.icons()));
+      each(has(folder, "icons") && quiet(() => folder.icons()),
+           icon => walkFolder(icon, depth + 1));
+    };
+    for (const sel of ["folderIcons", "allFolderIcons", "folders",
+                       "rootFolder", "dock", "dockFolder"])
+      if (has(model, sel)) each(quiet(() => model[sel]()),
+                                f => walkFolder(f, 0));
+    for (const sel of ["rootFolder", "dock"])
+      if (has(mgr, sel)) walkFolder(quiet(() => mgr[sel]()), 0);
   });
   return ids;
 }
 function allApps() {
+  // Native enumeration, copied from Perez's source (Prefs/FPPrefs.m
+  // FPInstalledApps + FPApplicationEligibility.h + groupApplications):
+  // LSApplicationWorkspace allInstalledApplications (fallback
+  // allApplications), eligibility ONLY isLaunchProhibited /
+  // isPlaceholder / isRemovedSystemApp / appTags contains "hidden",
+  // classify exclusively by applicationType System/User/Other (other
+  // is shown, never bundle-prefix), name localizedName/
+  // localizedShortName, identifier bundleIdentifier/
+  // applicationIdentifier with the FP419Plain check. The JS-only
+  // whitelist/type/path/icon/segment filters (v1.6.2-1.6.6) were
+  // dropping real apps -- "还有很多应用没有". allInstalledApplications
+  // already excludes the internal services allApplications leaks
+  // (system 184 placeholder icons), so no extra filtering is needed.
   const found = new Map();
-  const visible = visibleAppIds();
-  const pinnedSet = new Set(pinnedApps());
-  if (visible.size) log("FlankPane: app panel desktop-visible whitelist", visible.size);
   const probe = (o, sel) => (o && has(o, sel)) ? quiet(() => o[sel]()) : null;
-  const add = (bid, name, obj) => {
+  const plainId = bid => typeof bid === "string" && bid.length <= 255 &&
+    bid !== "com.apple.springboard" && bid[0] !== "." &&
+    bid[bid.length - 1] !== "." && !bid.includes("..") &&
+    /^[A-Za-z0-9.-]+$/.test(bid);
+  const eligible = obj => {
+    if (!obj) return true;
+    for (const flag of ["isLaunchProhibited", "isPlaceholder",
+                        "isRemovedSystemApp"])
+      if (probe(obj, flag)) return false;
+    let hidden = false;
+    each(probe(obj, "appTags"), t => { if (String(t) === "hidden") hidden = true; });
+    return !hidden;
+  };
+  const add = (bid, name, obj, strict) => {
     bid = String(bid || "");
-    if (!isRealAppId(bid) || found.has(bid)) return;
-    const type = obj ? probe(obj, "applicationType") : null;
-    if (type && type !== "System" && type !== "User") return;   // Internal/extension etc.
-    const sysFlag = obj ? probe(obj, "isSystemApplication") : null;
-    const system = type ? type === "System"
-      : (sysFlag !== null && sysFlag !== undefined ? !!sysFlag : bid.indexOf("com.apple.") === 0);
-    // Whitelist gates SYSTEM apps only (v1.6.6, Perez "少了很多应用"):
-    // SBIconView only renders on-screen icons and the icon-model probe
-    // can come back partial, so gating user apps on it dropped real
-    // installed apps. User apps are all accepted below; system apps
-    // still need a desktop icon (already-pinned stay listable).
-    if (system && visible.size && !visible.has(bid) && !pinnedSet.has(bid)) return;
-    if (obj) {
-      for (const flag of ["isPlaceholder", "isRemoved",
-                          "isLaunchProhibited", "isWebApplication", "isNewsstand",
-                          "isFolder", "isDownloading", "isAppClip", "isWatchKitApp"])
-        if (probe(obj, flag)) return;
-      // Hidden/restricted/not-displayable only disqualify system entries;
-      // a user app hidden from the home screen is still a real app.
-      if (system) {
-        for (const flag of ["isHidden", "isRestricted"])
-          if (probe(obj, flag)) return;
-        for (const flag of ["isInstalled", "isLaunchable", "launchable",
-                            "isVisible", "visible", "isDisplayable"])
-          if (probe(obj, flag) === false) return;
-      }
+    if (!plainId(bid) || found.has(bid)) return;
+    if (obj && !eligible(obj)) return;
+    // Strict filters only for the allApplications fallback source,
+    // which enumerates internal services; never for installed/icon ids.
+    if (strict && !isRealAppId(bid)) return;
+    const type = obj ? String(probe(obj, "applicationType") || "") : "";
+    const group = type === "System" ? "system" : type === "User" ? "user" : "other";
+    if (strict && group === "system") {
       const path = probe(obj, "bundlePath") ||
         (probe(obj, "bundleURL") && String(probe(obj, "bundleURL")));
-      if (path && !isRealAppPath(path)) return;   // system service, not an app
+      if (path && !isRealAppPath(path)) return;
+      if (!iconOf(bid)) return;
     }
-    name = String(name || "").trim();
-    if (!name || name === bid) name = String(appName(bid) || "").trim();
-    if (!name || name === bid) {
-      if (system) return;                       // no real display name: not an app
-      name = bid.split(".").pop();              // user app: last segment beats dropping it
-    }
-    const icon = iconOf(bid);
-    if (!icon && system) return;                // system: no icon = placeholder service
-    // Placeholder-icon tell: asset name mentions placeholder/generic.
-    const asset = icon && quiet(() => icon.imageAsset && icon.imageAsset() &&
-      icon.imageAsset().assetName && icon.imageAsset().assetName());
-    if (system && asset && /placeholder|generic|defaulticon/i.test(String(asset))) return;
-    // Canonical-id score for name dedupe: fewer/shorter segments win
-    // (com.apple.Home beats com.apple.Home.HomeUIService duplicates).
+    name = String(name || "").trim() ||
+      String(probe(obj, "localizedName") || "").trim() ||
+      String(probe(obj, "localizedShortName") || "").trim() ||
+      String(probe(obj, "displayName") || "").trim() || bid;
     const score = bid.split(".").length * 100 + bid.length;
-    found.set(bid, { bid, name, system, score });
+    found.set(bid, { bid, name, system: group === "system", group, score });
   };
-  safe("all apps SB", () => {
-    const ctrl = cls("SBApplicationController").sharedInstance();
-    for (const sel of ["allApplications", "_allApplications", "allInstalledApplications"]) {
-      if (!has(ctrl, sel)) continue;
-      each(ctrl[sel](), a => add(has(a, "bundleIdentifier") && quiet(() => a.bundleIdentifier()),
-        has(a, "displayName") && quiet(() => a.displayName()), a));
-      if (found.size) break;
-    }
-  });
-  // Always merge LS too (v1.6.6): either enumeration alone can be
-  // partial, which read as "少了很多应用"; add() dedupes by bundle id.
-  safe("all apps LS", () => {
+  const addProxy = (a, strict) => add(
+    probe(a, "bundleIdentifier") || probe(a, "applicationIdentifier"),
+    null, a, strict);
+  let installed = 0;
+  safe("all apps LS installed", () => {
     const ws = cls("LSApplicationWorkspace").call("defaultWorkspace");
-    each(ws.allApplications(), a => add(has(a, "bundleIdentifier") && quiet(() => a.bundleIdentifier()),
-      (has(a, "localizedName") && quiet(() => a.localizedName())) ||
-      (has(a, "itemName") && quiet(() => a.itemName())), a));
+    each(has(ws, "allInstalledApplications") &&
+         quiet(() => ws.allInstalledApplications()),
+         a => { addProxy(a, false); });
+    installed = found.size;
   });
-  // Fallback: pinned/recents are always listable (same real-app filter).
-  [...pinnedApps(), ...String(readPref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null, null));
-  // Dedupe system apps by display name (家庭 x3, 钱包 x4 in the
-  // photo): keep the most canonical bundle id for each name.
+  // Merge home-screen / App Library icon ids the installed list may
+  // miss (sideloaded etc.), resolving each to its LS/SB object.
+  const iconIds = visibleAppIds();
+  if (iconIds.size) log("FlankPane: app panel icon-model ids", iconIds.size,
+                        "installed", installed);
+  iconIds.forEach(bid => {
+    if (found.has(bid)) return;
+    const obj = quiet(() => cls("LSApplicationProxy")
+                  .call("applicationProxyForIdentifier:", bid)) ||
+      quiet(() => cls("SBApplicationController").sharedInstance()
+                  .applicationWithBundleIdentifier_(bid));
+    add(bid, null, obj, false);
+  });
+  if (!installed) {
+    // Native fallback, plus SB routes, all strict-filtered.
+    safe("all apps LS fallback", () => {
+      const ws = cls("LSApplicationWorkspace").call("defaultWorkspace");
+      each(has(ws, "allApplications") && quiet(() => ws.allApplications()),
+           a => addProxy(a, true));
+    });
+    safe("all apps SB fallback", () => {
+      const ctrl = cls("SBApplicationController").sharedInstance();
+      for (const sel of ["allApplications", "_allApplications",
+                         "allInstalledApplications", "allVisibleApplications"])
+        if (has(ctrl, sel)) each(quiet(() => ctrl[sel]()),
+                                 a => addProxy(a, true));
+    });
+  }
+  // Pinned/recents always listable (native preserves manual selections).
+  [...pinnedApps(), ...String(readPref("recents") || "").split(",")]
+    .forEach(b => add(b && b.trim(), null, null, false));
+  // Dedupe system apps by display name (家庭 x3, 钱包 x4 photo):
+  // keep the most canonical bundle id for each name.
   const byName = new Map();
   for (const a of found.values()) {
-    const key = a.system ? "sys:" + a.name.toLowerCase().replace(/\s+/g, "") : "user:" + a.bid;
+    const key = a.system ? "sys:" + a.name.toLowerCase().replace(/\s+/g, "")
+                         : a.group + ":" + a.bid;
     const prev = byName.get(key);
     if (!prev || a.score < prev.score) byName.set(key, a);
   }
@@ -1560,9 +1528,12 @@ function showAppPanel(query) {
   };
   // Four-grid is for ADDING apps to the sidebar (tap = add/remove),
   // split system / user apps; it never opens a pane.
-  const sysApps = all.filter(a => a.system), userApps = all.filter(a => !a.system);
+  const sysApps = all.filter(a => a.group === "system"),
+        userApps = all.filter(a => a.group === "user"),
+        otherApps = all.filter(a => a.group === "other");
   section("系统应用", sysApps);
   section("用户应用", userApps);
+  section("其他应用", otherApps);   // native FPOtherSection, shown not dropped
   if (!all.length) scroll.addSubview_(settingLabel("没有找到应用", [16, y + 8, 160, 24], 14, 0));
   quiet(() => scroll.setContentSize_([w, y + 16]));
   ui.appPanel.setTransform_([1, 0, 0, 1, 0, 0]);
@@ -1572,7 +1543,8 @@ function showAppPanel(query) {
   ui.window.setHidden_(false);
   appPanelShown = true;
   log("FlankPane: app panel shown (four-grid add apps) system", sysApps.length,
-      "user", userApps.length, q ? "search " + q : "tap adds to sidebar");
+      "user", userApps.length, "other", otherApps.length,
+      q ? "search " + q : "tap adds to sidebar");
   // Search without a delegate (pump-safe): poll the field while shown.
   const token = ++appSearchToken;
   const poll = () => {
@@ -1821,7 +1793,7 @@ function openPane(bid, originRect) {
   });
   layout();
   applyNativeShadow();
-  showLaunchIcon(bid);                 // cold/warm: icon until first frame
+  // No launch icon cover (Perez): open straight to content.
   ui.pane.setHidden_(false);
   setChromeVisible(true);
   animatePaneIn();
@@ -1862,7 +1834,6 @@ function closePane() {
   // Clear openBid BEFORE teardown: hooks firing during unhost must not
   // see stale state fighting the next hosted app.
   openBid = null; resetKeyboardState();
-  hideLaunchIcon();
   if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }  // hide BEFORE unhost: presenter teardown must not flash content
   inTurn(unhost);
   log("FlankPane: closed");
