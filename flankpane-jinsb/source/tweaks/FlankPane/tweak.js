@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.4";
+const VERSION = "1.6.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1171,7 +1171,7 @@ function togglePin(bid) {
   pinned = was ? pinned.filter(x => x !== bid) : [bid, ...pinned].slice(0, 12);
   storePref("apps", pinned.join(","));
   log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "saved apps=" + pinned.join(","));
-  if (sidebarShown) showSidebar();   // refresh order + pin dot in place
+  if (sidebarShown) showSidebar();   // refresh order in place (no sidebar pin dot)
   if (appPanelShown) showAppPanel(appSearchText);
 }
 // Sidebar layout (Perez photo): recent apps on top (2 when pinned apps
@@ -1674,13 +1674,7 @@ function showSidebar() {
       row.addSubview_(grey);
       row.setAlpha_(0.45);
     }
-    if (pinnedApps().includes(bid)) {   // pin dot, bottom-right of icon
-      const dot = cls("UIView").alloc().initWithFrame_([32, 32, 10, 10]);
-      dot.setBackgroundColor_(color("systemBlueColor"));
-      dot.layer().setCornerRadius_(5);
-      dot.setUserInteractionEnabled_(false);
-      row.addSubview_(dot);
-    }
+    // no blue pin dot on sidebar rows (Perez); panel keeps 已添加 mark
     railScroll.addSubview_(row);
     sidebarRows.push(row);
     sidebarRowFrames.push([railX + 10, railY + rowY, 44, 44]);
