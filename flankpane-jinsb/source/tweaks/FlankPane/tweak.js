@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.2) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -16,13 +16,15 @@
 //     invalidated on close (never lock to a null target — that ends SpringBoard),
 //     and the keyboard window's layer is scaled/translated by never-ending
 //     CABasicAnimations so the keyboard sits inside the pane, flush with its bottom;
-//   * one SBFTouchPassThroughWindow at level 1999 holds trigger, sidebar and pane.
+//   * one SBFTouchPassThroughWindow at level 100 (native FlankPane's FPOverlay
+//     level) holds trigger, sidebar and pane: above normal apps, below Control
+//     Center / Notification Center / CoverSheet, so the pane never covers them.
 // No valueForKey: probing, no global touch hooks, no fake handler objects.
 //
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -377,7 +379,9 @@ function build() {
   ui = { window: win, scene, target: cls(TARGET).alloc() };
   win.setHidden_(true);
   win.setFrame_([0, 0, sw, sh]);
-  win.setWindowLevel_(1999);                       // below alerts
+  win.setWindowLevel_(100);                        // native FPOverlay level: above apps,
+                                                   // below CC/NC/CoverSheet (keyboard is its
+                                                   // own window, fitted by layer scale)
   win.setBackgroundColor_(color("clearColor"));
   if (typeof whenGone === "function") whenGone(win, "setHidden:", 1);
 
@@ -764,6 +768,22 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
        // identify. Settings already intercepted need no repair (no drift).
        if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
        return r;
+     });
+// Control Center / Notification Center coming up: the pane window (level 100)
+// is already below them, so it stays open underneath and is still there when
+// they dismiss -- unlike PullOver, which closes. Just park the sidebar so it
+// is not left hanging open behind them (hooks PullOver proved on 2.1.1).
+function systemOverlayWillPresent(what) {
+  if (sidebarShown) { hideSidebar(); log("FlankPane:", what, "presenting; sidebar parked, pane stays underneath"); }
+}
+hook("SBControlCenterController", "_willPresent", (self, orig) => {
+  try { systemOverlayWillPresent("control center"); } catch (e) { log("FlankPane cc:", String(e)); }
+  orig();
+});
+hook("SBCoverSheetPresentationManager", "_prepareForPresentationTransitionForUserGesture:",
+     (self, orig, gesture) => {
+       try { systemOverlayWillPresent("cover sheet"); } catch (e) { log("FlankPane coversheet:", String(e)); }
+       orig(gesture);
      });
 hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   orig();
