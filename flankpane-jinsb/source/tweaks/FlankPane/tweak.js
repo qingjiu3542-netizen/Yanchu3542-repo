@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.17";
+const VERSION = "1.6.18";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -734,6 +734,7 @@ function waitForScene(bid, id, attempt) {
 // issued during the sidebar slide and the chat box lagged (v0.8.3-0.8.6).
 // Layer animations touch only presentation, never model geometry, so
 // keyboard timing is untouched.
+const timingFnCache = {};   // one CAMediaTimingFunction per curve, reused
 function layerAnim(view, key, path, from, to, dur, curve) {
   safe("layer anim", () => {
     const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
@@ -756,13 +757,20 @@ function layerAnim(view, key, path, from, to, dur, curve) {
     const spring = curve === 8 ? [0.34, 1.56, 0.64, 1] :
                    curve === 9 ? [0.36, 0, 0.66, -0.56] :
                    curve === 10 ? [0.34, 1.35, 0.64, 1] : null;
-    let tf = spring && quiet(() => cls("CAMediaTimingFunction")
-      .call("functionWithControlPoints::::", spring[0], spring[1], spring[2], spring[3]));
-    if (!tf && curve === 7) tf = quiet(() => cls("CAMediaTimingFunction")
-      .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
-    if (!tf) tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:",
-      curve === 0 ? "easeInEaseOut" : curve === 1 ? "easeIn" :
-      curve === 3 ? "linear" : "easeOut"));
+    // Cached: a pane open fires 4 layerAnims sharing curves 8/10, a
+    // highlight change 4 sharing curve 10 -- allocating a fresh timing
+    // function through the bridge for each one taxed the first frames.
+    let tf = timingFnCache[curve];
+    if (!tf) {
+      tf = spring && quiet(() => cls("CAMediaTimingFunction")
+        .call("functionWithControlPoints::::", spring[0], spring[1], spring[2], spring[3]));
+      if (!tf && curve === 7) tf = quiet(() => cls("CAMediaTimingFunction")
+        .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
+      if (!tf) tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:",
+        curve === 0 ? "easeInEaseOut" : curve === 1 ? "easeIn" :
+        curve === 3 ? "linear" : "easeOut"));
+      if (tf) timingFnCache[curve] = tf;
+    }
     if (tf) a.call("setTimingFunction:", tf);
     view.layer().call("addAnimation:forKey:", a, key);
   });
@@ -772,13 +780,33 @@ function layerAnim(view, key, path, from, to, dur, curve) {
 // or a highlight zoom then continues from where it visibly is instead
 // of snapping back to the model value -- the main perceived stutter in
 // rapid select/slide reversals. No presentationLayer/KVC probing.
+function bezierY(curve, p) {
+  // Exact y(x) of the layerAnim control points (Newton on x(t)), so an
+  // interrupted slide/highlight resumes at its true presentation value
+  // including overshoot, instead of an easeOut guess that visibly jumps
+  // when reversing near the spring peak.
+  const cp = curve === 8 ? [0.34, 1.56, 0.64, 1] :
+             curve === 9 ? [0.36, 0, 0.66, -0.56] :
+             curve === 10 ? [0.34, 1.35, 0.64, 1] : null;
+  if (!cp) return 1 - Math.pow(1 - p, 3);
+  let t = p;
+  for (let i = 0; i < 5; i++) {
+    const u = 1 - t;
+    const x = 3 * u * u * t * cp[0] + 3 * u * t * t * cp[2] + t * t * t - p;
+    const dx = 3 * u * u * cp[0] + 6 * u * t * (cp[2] - cp[0]) +
+               3 * t * t * (1 - cp[2]);
+    if (!dx) break;
+    t = Math.min(1, Math.max(0, t - x / dx));
+  }
+  const u = 1 - t;
+  return 3 * u * u * t * cp[1] + 3 * u * t * t * cp[3] + t * t * t;
+}
 function animCurrent(track, fallback) {
   if (!track) return fallback;
   const p = (Date.now() - track.at) / (track.dur * 1000);
   if (p >= 1) return track.to;
   if (p <= 0) return track.from;
-  const e = 1 - Math.pow(1 - p, 3);
-  return track.from + (track.to - track.from) * e;
+  return track.from + (track.to - track.from) * bezierY(track.curve, p);
 }
 let railTxTrack = null, railOpTrack = null, backdropOpTrack = null;
 function clearLayerAnims(view, keys) {
@@ -853,7 +881,13 @@ function animatePaneIn() {
     paneAnimating = false;
     setPaneRasterize(false);
     clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty", "fp.appear.corner"]);
-    applyNativeShadow();               // shadow back once motion settles
+    // Shadow back once motion settles, faded in over .22s instead of
+    // popping in one frame (model lands on target, presentation eases).
+    const dark = Number(quiet(() => ui.pane.traitCollection().userInterfaceStyle())) === 2;
+    applyNativeShadow();
+    layerAnim(ui.pane, "fp.shadow.in", "shadowOpacity", 0, dark ? 0.35 : 0.22, 0.22, 10);
+    after(0.25, () => { if (token === paneAnimToken && ui)
+      clearLayerAnims(ui.pane, ["fp.shadow.in"]); });
   } });
 }
 function animatePaneOut(done) {          // minimize: shrink back to icon + fade, .32s
@@ -1457,7 +1491,13 @@ function visibleAppIds() {
   });
   return ids;
 }
+let allAppsCache = null;   // {at, list}: enumeration is hundreds of bridge probes
 function allApps() {
+  // Search typing re-renders the panel per keystroke; re-enumerating
+  // every installed app + icon model each time hitched typing and the
+  // panel entrance. Installed set changes rarely: 60s cache.
+  if (allAppsCache && Date.now() - allAppsCache.at < 60000)
+    return allAppsCache.list;
   // Native enumeration, copied from Perez's source (Prefs/FPPrefs.m
   // FPInstalledApps + FPApplicationEligibility.h + groupApplications):
   // LSApplicationWorkspace allInstalledApplications (fallback
@@ -1559,7 +1599,9 @@ function allApps() {
     const prev = byName.get(key);
     if (!prev || a.score < prev.score) byName.set(key, a);
   }
-  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const list = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  allAppsCache = { at: Date.now(), list };
+  return list;
 }
 function appCell(parent, app, x, y, idx) {
   const bid = app.bid;
@@ -1731,9 +1773,9 @@ function hideSidebar() {
     // the capsule leaves (v1.6.14; same curves, split durations only).
     layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 0, 0.28, 9);
     layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 0, 0.28, 9);
-    railTxTrack = { from: txFrom, to: 80, at: Date.now(), dur: 0.36 };
-    railOpTrack = { from: opFrom, to: 0, at: Date.now(), dur: 0.28 };
-    backdropOpTrack = { from: bdFrom, to: 0, at: Date.now(), dur: 0.28 };
+    railTxTrack = { from: txFrom, to: 80, at: Date.now(), dur: 0.36, curve: 9 };
+    railOpTrack = { from: opFrom, to: 0, at: Date.now(), dur: 0.28, curve: 9 };
+    backdropOpTrack = { from: bdFrom, to: 0, at: Date.now(), dur: 0.28, curve: 9 };
     const token = sidebarToken;
     after(0.38, () => { if (token === sidebarToken && ui && !sidebarShown) {
       ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
@@ -1907,9 +1949,9 @@ function showSidebar(inPlace) {
     layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", txFrom, 0, 0.42, 10);
     layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 1, 0.30, 10);
     layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 1, 0.32, 10);
-    railTxTrack = { from: txFrom, to: 0, at: Date.now(), dur: 0.42 };
-    railOpTrack = { from: opFrom, to: 1, at: Date.now(), dur: 0.30 };
-    backdropOpTrack = { from: bdFrom, to: 1, at: Date.now(), dur: 0.32 };
+    railTxTrack = { from: txFrom, to: 0, at: Date.now(), dur: 0.42, curve: 10 };
+    railOpTrack = { from: opFrom, to: 1, at: Date.now(), dur: 0.30, curve: 10 };
+    backdropOpTrack = { from: bdFrom, to: 1, at: Date.now(), dur: 0.32, curve: 10 };
   }
   sidebarShown = true;
   const token = sidebarToken;
@@ -1960,7 +2002,12 @@ function highlightSidebarAt(point) {
       .call("initWithStyle:", 1);
     if (railHaptic) railHaptic.impactOccurred();
   });
-  sidebarRows.forEach((row, i) => safe("rail highlight", () => {
+  // Only rows whose scale/alpha actually change get bridge calls:
+  // hit->hit touches 2 rows, entering/leaving the dimmed state all.
+  const prevHit = lastRailHighlight;
+  sidebarRows.forEach((row, i) => {
+    if (prevHit >= 0 && hit >= 0 && i !== prevHit && i !== hit) return;
+    safe("rail highlight", () => {
     // Highlight without layer border color: scale + alpha only. Model
     // values land instantly (hit-testing/selection unchanged); on a
     // hit change the presentation eases between them on the soft
@@ -1981,15 +2028,16 @@ function highlightSidebarAt(point) {
       const opFrom = animCurrent(tr.opacity, prevAlpha);
       if (sc !== prevSc) {
         layerAnim(row, "fp.rail.highlight.scale", "transform.scale", scFrom, sc, 0.20, 10);
-        tr.scale = { from: scFrom, to: sc, at: Date.now(), dur: 0.20 };
+        tr.scale = { from: scFrom, to: sc, at: Date.now(), dur: 0.20, curve: 10 };
       }
       if (alpha !== prevAlpha) {
         layerAnim(row, "fp.rail.highlight.opacity", "opacity", opFrom, alpha, 0.20, 10);
-        tr.opacity = { from: opFrom, to: alpha, at: Date.now(), dur: 0.20 };
+        tr.opacity = { from: opFrom, to: alpha, at: Date.now(), dur: 0.20, curve: 10 };
       }
       railHighlightTracks[i] = tr;
     }
-  }));
+    });
+  });
   lastRailHighlight = hit;
   return hit;
 }
