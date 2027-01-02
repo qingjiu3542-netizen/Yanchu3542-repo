@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.4";
+const VERSION = "1.3.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -390,12 +390,27 @@ function forceSceneRelayout() {
     if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(false);
     if (has(settings, "setOccluded:")) settings.setOccluded_(false);
     if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
-    if (has(settings, "setFrame:")) settings.setFrame_(sceneTargetFrame());
+    const target = sceneTargetFrame();
+    if (has(settings, "setFrame:")) settings.setFrame_(target);
     applyDisplayOverride(settings, current);
     updatingSettings = true;
-    try { hosted.scene.call("updateSettings:withTransitionContext:", settings, null); }
-    finally { updatingSettings = false; }
-    log("FlankPane: scene relayout forced frame", sceneTargetFrame().join(","));
+    try {
+      // Log evidence (v1.3.3, Douyin/WeChat): every geometry value was
+      // already exact (pane/canvas 402x874, scale 1, display restored)
+      // yet the page stayed misaligned. Re-sending IDENTICAL settings
+      // is diffed away by FBScene -- the app never receives a relayout
+      // transaction, so a sheet laid out against the 714 canvas keeps
+      // that layout inside the 874 frame. Toggle height by 1pt first,
+      // then send the exact final frame: two real transactions, final
+      // geometry exact, app recomputes against the real canvas.
+      const nudge = target.slice(); nudge[3] = Math.max(1, target[3] - 1);
+      const first = settings.mutableCopy();
+      if (has(first, "setFrame:")) first.setFrame_(nudge);
+      hosted.scene.call("updateSettings:withTransitionContext:", first, null);
+      if (has(settings, "setFrame:")) settings.setFrame_(target);
+      hosted.scene.call("updateSettings:withTransitionContext:", settings, null);
+    } finally { updatingSettings = false; }
+    log("FlankPane: scene relayout forced frame", target.join(","), "(1pt toggle)");
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
