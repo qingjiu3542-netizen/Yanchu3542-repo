@@ -4,7 +4,7 @@
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "0.4.4",
+ "version": "0.4.5",
  "prefs": [
   {
    "key": "bundleId",
@@ -79,7 +79,7 @@
    "key": "sidebarCount",
    "title": "侧栏显示应用数",
    "kind": "slider",
-   "default": 6,
+   "default": 8,
    "min": 1,
    "max": 8,
    "step": 1

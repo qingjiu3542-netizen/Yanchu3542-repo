@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.4";
+const VERSION = "0.4.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -41,6 +41,8 @@ let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signa
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
 let pillOpen = false, pillToken = 0;   // pill buttons expanded + auto-collapse token
+let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
+let paneAnimToken = 0;                 // appearance/minimize animation generation
 let keyFrameH = 0, keyEstimated = false, lastShift = -1;  // keyboard height (screen pt), 0 = down
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
@@ -362,6 +364,43 @@ function waitForScene(bid, id, attempt) {
   after(0.3, () => inTurn(() => waitForScene(bid, id, attempt + 1)));
 }
 
+// ---- motion (native FPAnimationPolicy / sidebar animator, layer-only) ----
+// Native: appearance .50s from scale .85 / alpha .84 / offset -34, damping .86;
+// minimize .30s; sidebar spring in .42s / out .32s, damping .78, tucked +80.
+// JS: CABasicAnimation on the pane/sidebar layer only -- never wrap layout()
+// in an animation (v0.4.0 did that and was worse on device).
+function layerAnim(view, key, path, from, to, dur) {
+  safe("layer anim", () => {
+    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
+    a.call("setFromValue:", from); a.call("setToValue:", to);
+    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
+    a.call("setFillMode:", "forwards");
+    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"));
+    if (tf) a.call("setTimingFunction:", tf);
+    view.layer().call("addAnimation:forKey:", a, key);
+  });
+}
+function clearLayerAnims(view, keys) {
+  keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
+}
+function animatePaneIn() {
+  if (!ui) return;
+  const token = ++paneAnimToken;
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
+  layerAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.5);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", -34, 0, 0.5);
+  after(0.55, () => { if (token === paneAnimToken && ui)
+    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.opacity", "fp.appear.ty"]); });
+}
+function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
+  if (!ui) { done(); return; }
+  const token = ++paneAnimToken;
+  layerAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3);
+  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.3);
+  after(0.32, () => { if (ui) clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
+                      if (token === paneAnimToken) done(); });
+}
+
 // ---- window, trigger, sidebar, pane ----
 function gesture(kind, name, view) {
   const g = cls(kind).alloc().call("initWithTarget:action:", ui.target, ACTION);
@@ -413,17 +452,42 @@ function build() {
   ui.minBtn = pillButton("—", "fp-min");
   ui.closeBtn = pillButton("✕", "fp-close");
 
-  ui.grip = cls("UIView").alloc().initWithFrame_([270, 370, 30, 30]);
-  ui.grip.setBackgroundColor_(color("clearColor"));
-  const gripDot = cls("UIView").alloc().initWithFrame_([16, 16, 10, 10]);
-  gripDot.setBackgroundColor_(color("whiteColor").colorWithAlphaComponent_(0.35));
-  gripDot.layer().setCornerRadius_(5);
-  gripDot.setUserInteractionEnabled_(false);
-  ui.grip.addSubview_(gripDot);
-  ui.pane.addSubview_(ui.grip);
-  gesture("UIPanGestureRecognizer", "fp-resize", ui.grip);
+  // Native four-edge areas (FPHost viewDidLoad + FPHostGestureAreas359):
+  // invisible 16pt bands centred on each border -- tap top/left = return to
+  // fullscreen, tap bottom/right = minimize; long-press (.35s) any edge drags
+  // the window; 36pt corner arcs long-press to resize (centre-anchored, like
+  // native windowScale), tap a bottom corner = side-hang (JS: minimize);
+  // 80x18 bottom-centre area pans to drag, tap minimizes (style-1 default).
+  // They live on the window (pane clips its bounds), laid out in layout().
+  ui.edges = {}; ui.corners = [];
+  ["top", "left", "bottom", "right"].forEach(side => {
+    const e = cls("UIView").alloc().initWithFrame_([0, 0, 10, 10]);
+    e.setBackgroundColor_(color("clearColor")); e.setHidden_(true);
+    win.addSubview_(e); ui.edges[side] = e;
+    gesture("UITapGestureRecognizer", "fp-edge-" + side, e);
+    const hold = gesture("UILongPressGestureRecognizer", "fp-edge-" + side + "-hold", e);
+    quiet(() => hold.call("setMinimumPressDuration:", 0.35));
+  });
+  for (let i = 0; i < 4; i++) {
+    const c = cls("UIView").alloc().initWithFrame_([0, 0, 36, 36]);
+    c.setBackgroundColor_(color("clearColor")); c.setHidden_(true);
+    win.addSubview_(c); ui.corners.push(c);
+    const hold = gesture("UILongPressGestureRecognizer", "fp-corner-" + i + "-hold", c);
+    quiet(() => hold.call("setMinimumPressDuration:", 0.35));
+    if (i >= 2) gesture("UITapGestureRecognizer", "fp-corner-" + i, c);
+  }
+  ui.areaBottom = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
+  ui.areaBottom.setBackgroundColor_(color("clearColor")); ui.areaBottom.setHidden_(true);
+  win.addSubview_(ui.areaBottom);
+  gesture("UITapGestureRecognizer", "fp-area-bottom", ui.areaBottom);
+  gesture("UIPanGestureRecognizer", "fp-area-move", ui.areaBottom);
 
-  ui.sidebar = cls("UIView").alloc().initWithFrame_([0, 0, 168, 100]);
+  ui.backdrop = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
+  ui.backdrop.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.10));
+  ui.backdrop.setHidden_(true);
+  win.addSubview_(ui.backdrop);
+  gesture("UITapGestureRecognizer", "fp-backdrop", ui.backdrop);
+  ui.sidebar = cls("UIView").alloc().initWithFrame_([0, 0, 64, 100]);
   ui.sidebar.setClipsToBounds_(true);
   ui.sidebar.layer().setCornerRadius_(22);
   ui.sidebar.setHidden_(true);
@@ -458,9 +522,14 @@ function pillButton(text, name) {
   gesture("UITapGestureRecognizer", name, b);
   return b;
 }
+function setChromeVisible(v) {
+  if (!ui || !ui.edges) return;
+  Object.keys(ui.edges).forEach(k => ui.edges[k].setHidden_(!v));
+  ui.corners.forEach(c => c.setHidden_(!v));
+  ui.areaBottom.setHidden_(!v);
+}
 function raiseChrome() {
   if (!ui) return;
-  ui.pane.bringSubviewToFront_(ui.grip);
   ui.pane.bringSubviewToFront_(ui.minBtn);
   ui.pane.bringSubviewToFront_(ui.closeBtn);
   ui.pane.bringSubviewToFront_(ui.pill);
@@ -491,7 +560,16 @@ function layout() {
   ui.pill.setFrame_([(w - PILL_W) / 2, 8, PILL_W, PILL_H]);
   ui.minBtn.setFrame_([w / 2 - PILL_W / 2 - 6 - BTN, 2, BTN, BTN]);
   ui.closeBtn.setFrame_([w / 2 + PILL_W / 2 + 6, 2, BTN, BTN]);
-  ui.grip.setFrame_([w - 30, h - 30, 30, 30]);
+  if (ui.edges) {                     // 16pt bands centred on each border
+    const t = 16;
+    ui.edges.top.setFrame_([x, y - t / 2, w, t]);
+    ui.edges.bottom.setFrame_([x, y + h - t / 2, w, t]);
+    ui.edges.left.setFrame_([x - t / 2, y, t, h]);
+    ui.edges.right.setFrame_([x + w - t / 2, y, t, h]);
+    const cs = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]];
+    ui.corners.forEach((c, i) => c.setFrame_([cs[i][0] - 18, cs[i][1] - 18, 36, 36]));
+    ui.areaBottom.setFrame_([x + (w - 80) / 2, y + h - 18, 80, 18]);
+  }
   if (hosted && hosted.view) {
     const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
@@ -508,7 +586,7 @@ function layout() {
   }
 }
 function sidebarApps() {
-  const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 6));
+  const count = Math.min(8, Math.max(1, Number(pref("sidebarCount")) || 8));
   const pinned = String(pref("apps") || "").split(",").map(s => s.trim()).filter(Boolean);
   const recents = String(pref("recents") || "").split(",").map(s => s.trim()).filter(Boolean);
   const extra = [];
@@ -538,46 +616,97 @@ function sidebarApps() {
 }
 function hideSidebar() {
   sidebarToken++; sidebarShown = false;
-  if (ui) ui.sidebar.setHidden_(true);
+  if (!ui) return;
+  ui.backdrop.setHidden_(true);
+  if (!quiet(() => ui.sidebar.isHidden())) {
+    // native: spring out .32s to tucked (+80), then hide
+    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.32);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.32);
+    const token = sidebarToken;
+    after(0.34, () => { if (token === sidebarToken && ui && !sidebarShown) {
+      ui.sidebar.setHidden_(true);
+      clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]); } });
+  }
 }
 function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); }
+// Native rail (FPHost layoutRadialIconsInBounds + rebuildMenu): 64 wide,
+// vertically centred, 8pt from the right edge, corner 22, system-material
+// blur at SidebarOpacity (0.4), 44pt icons at x=10 on 60pt rows, icon corner
+// 13 with a white .38 border, dim backdrop (0.10) tap-outside closes, no
+// auto-hide. Springs in from tucked +80 over .42s.
 function showSidebar() {
   if (!build()) return;
   const bids = sidebarApps();
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
-  const [sw, sh] = screenSize(), rowH = 56, w = 168, h = bids.length * rowH + 12;
-  const opacity = Math.min(1, Math.max(0.1, Number(pref("sidebarOpacity")) || 0.4));
+  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 4;
+  const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
-  sidebarBids = bids;
-  ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
+  sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
+  const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
+  const blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
+    cls("UIBlurEffect").call("effectWithStyle:", 8)));   // systemMaterial-ish
+  if (blur) {
+    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(opacity);
+    blur.setUserInteractionEnabled_(false);
+    ui.sidebar.addSubview_(blur);
+    ui.sidebar.setBackgroundColor_(color("clearColor"));
+  } else {
+    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
+  }
   bids.forEach((bid, i) => {
-    const row = cls("UIView").alloc().initWithFrame_([6, 6 + i * rowH, w - 12, rowH - 6]);
-    row.setBackgroundColor_(color("whiteColor").colorWithAlphaComponent_(0.14));
-    row.layer().setCornerRadius_(12);
-    const icon = cls("UIImageView").alloc().initWithFrame_([8, 7, 36, 36]);
+    const row = cls("UIView").alloc().initWithFrame_([10, 10 + i * 60, 44, 44]);
+    row.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.60));
+    row.layer().setCornerRadius_(13);
+    row.layer().setBorderWidth_(1);
+    quiet(() => row.layer().call("setBorderColor:",
+      color("whiteColor").colorWithAlphaComponent_(0.38).CGColor()));
+    row.setClipsToBounds_(true);
+    const icon = cls("UIImageView").alloc().initWithFrame_([0, 0, 44, 44]);
     const img = iconOf(bid);
     if (img) icon.setImage_(img);
-    icon.setContentMode_(1);
+    icon.setContentMode_(2);           // aspect fill, like native
     icon.setUserInteractionEnabled_(false);
     row.addSubview_(icon);
-    const label = cls("UILabel").alloc().initWithFrame_([52, 0, w - 64, rowH - 6]);
-    label.setText_((bid === minimizedBid ? "● " : "") + appName(bid));
-    label.setTextColor_(color("whiteColor"));
-    label.setFont_(cls("UIFont").systemFontOfSize_(14));
-    label.setUserInteractionEnabled_(false);
-    row.addSubview_(label);
+    if (bid === minimizedBid) {
+      const dot = cls("UIView").alloc().initWithFrame_([34, 2, 8, 8]);
+      dot.setBackgroundColor_(color("systemBlueColor"));
+      dot.layer().setCornerRadius_(4); dot.setUserInteractionEnabled_(false);
+      row.addSubview_(dot);
+    }
     ui.sidebar.addSubview_(row);
+    sidebarRows.push(row);
+    sidebarRowFrames.push([railX + 10, railY + 10 + i * 60, 44, 44]);
     gesture("UITapGestureRecognizer", "fp-pick-" + i, row);
   });
-  ui.sidebar.setFrame_([sw - w - 8, Math.max(60, sh - h - 120), w, h]);
+  ui.sidebar.setFrame_([railX, railY, w, h]);
+  ui.window.bringSubviewToFront_(ui.backdrop);
   ui.window.bringSubviewToFront_(ui.sidebar);
   ui.window.bringSubviewToFront_(ui.trigger);
+  ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
-  sidebarShown = true;
+  clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
+  layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42);
+  layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42);
   const token = ++sidebarToken;
-  after(5, () => { if (token === sidebarToken) hideSidebar(); });
+  after(0.45, () => { if (token === sidebarToken && ui && sidebarShown)
+    clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]); });
+  sidebarShown = true;
   log("FlankPane: sidebar shown", bids.join(","));
+}
+function highlightSidebarAt(point) {
+  let hit = -1;
+  if (point) sidebarRowFrames.forEach((f, i) => {
+    if (point[0] >= f[0] && point[0] < f[0] + f[2] &&
+        point[1] >= f[1] && point[1] < f[1] + f[3]) hit = i;
+  });
+  sidebarRows.forEach((row, i) => safe("rail highlight", () => {
+    row.layer().setBorderWidth_(i === hit ? 4 : 1);
+    quiet(() => row.layer().call("setBorderColor:", (i === hit
+      ? color("systemBlueColor")
+      : color("whiteColor").colorWithAlphaComponent_(0.38)).CGColor()));
+  }));
+  return hit;
 }
 
 // ---- open / minimize / close ----
@@ -599,6 +728,8 @@ function openPane(bid) {
   setPillButtons(false);
   layout();
   ui.pane.setHidden_(false);
+  setChromeVisible(true);
+  animatePaneIn();
   ui.window.setHidden_(false);
   ui.window.bringSubviewToFront_(ui.pane);
   ui.window.bringSubviewToFront_(ui.trigger);
@@ -614,7 +745,8 @@ function minimizePane() {
   saveFrame();
   minimizedBid = openBid;
   endKeyboard();
-  ui.pane.setHidden_(true);
+  setChromeVisible(false);
+  animatePaneOut(() => { if (ui && minimizedBid) ui.pane.setHidden_(true); });
   hideSidebar();
   log("FlankPane: minimized", minimizedBid, "(restore from the sidebar)");
 }
@@ -622,6 +754,8 @@ function restorePane() {
   if (!minimizedBid || !hosted) return;
   minimizedBid = null;
   ui.pane.setHidden_(false);
+  setChromeVisible(true);
+  animatePaneIn();
   ui.window.setHidden_(false);
   setForeground(hosted.scene, true);
   layout();
@@ -635,7 +769,7 @@ function closePane() {
   saveFrame();
   inTurn(unhost);
   openBid = null; minimizedBid = null; keyTop = null; keyFrameH = 0;
-  if (ui) ui.pane.setHidden_(true);
+  if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }
   log("FlankPane: closed");
 }
 
@@ -643,21 +777,64 @@ function closePane() {
 function onPan(g, kind) {
   const state = Number(g.state());               // 1 began, 2 changed, 3 ended, 4 cancelled
   if (kind === "fp-trigger-pan") {
+    // Native handlePan: inward >= 12 opens the rail mid-drag, dragging over
+    // an icon highlights it (blue 4pt border), releasing on it selects it;
+    // cancelling a drag that opened the rail dismisses it again.
+    if (state === 1) { triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 }; return; }
+    if (!triggerDrag) triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 };
+    const t = quiet(() => g.translationInView_(ui.window)) || [0, 0];
+    if (state >= 4) {
+      if (triggerDrag.opened && !triggerDrag.wasShown) hideSidebar();
+      triggerDrag = null; highlightSidebarAt(null); return;
+    }
+    if (!triggerDrag.opened && t[0] <= -12 && state !== 3) {
+      triggerDrag.opened = true; showSidebar();
+    }
+    if (sidebarShown) {
+      const point = quiet(() => g.locationInView_(ui.window));
+      triggerDrag.hit = highlightSidebarAt(point);
+    }
     if (state === 3) {
-      const t = g.translationInView_(ui.window);
-      if (t[0] < -20) showSidebar();
+      const hit = triggerDrag.hit, opened = triggerDrag.opened;
+      triggerDrag = null; highlightSidebarAt(null);
+      if (hit >= 0 && sidebarBids[hit]) { hideSidebar(); openPane(sidebarBids[hit]); }
+      else if (!opened && t[0] < -20) showSidebar();
     }
     return;
   }
   if (!frame) return;
-  if (state === 1) { drag = { kind, f: frame.slice() }; if (pillOpen) setPillButtons(false); return; }
+  const isHold = kind.indexOf("-hold") > 0;
+  if (state === 1) {
+    drag = { kind, f: frame.slice(),
+             start: quiet(() => g.locationInView_(ui.window)) || null };
+    if (pillOpen) setPillButtons(false);
+    return;
+  }
   if (!drag || drag.kind !== kind) return;
-  const t = g.translationInView_(ui.window);     // the only read a drag needs
   const [sw, sh] = screenSize(), f = drag.f;
-  if (kind === "fp-move") {
+  let t = quiet(() => g.translationInView_(ui.window));
+  if (isHold) {                        // long-press: derive delta from location
+    const loc = quiet(() => g.locationInView_(ui.window));
+    t = (loc && drag.start) ? [loc[0] - drag.start[0], loc[1] - drag.start[1]] : [0, 0];
+  }
+  if (!t) t = [0, 0];
+  if (kind === "fp-move" || kind === "fp-area-move" ||
+      (isHold && kind.indexOf("fp-edge-") === 0)) {
     frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
              Math.min(Math.max(f[1] + t[1], 0), sh - 40), f[2], f[3]];
-  } else {                            // resize keeps the aspect: dominant axis wins
+  } else if (isHold && kind.indexOf("fp-corner-") === 0) {
+    // Native corner resize scales about the window centre (windowScale).
+    const ratio = aspectRatio(), cx = f[0] + f[2] / 2, cy = f[1] + f[3] / 2;
+    const loc = quiet(() => g.locationInView_(ui.window));
+    let w = f[2];
+    if (loc && drag.start) {
+      const d0 = Math.max(1, Math.hypot(drag.start[0] - cx, drag.start[1] - cy));
+      const d1 = Math.hypot(loc[0] - cx, loc[1] - cy);
+      w = f[2] * d1 / d0;
+    }
+    w = Math.round(Math.min(Math.max(w, 160), sw, sh / ratio));
+    frame = frameForWidth(cx - w / 2, cy - w * ratio / 2, w);
+  } else {                            // fp-resize (kept): aspect, dominant axis
     const ratio = aspectRatio();
     const dw = Math.abs(t[0]) >= Math.abs(t[1]) / ratio ? t[0] : t[1] / ratio;
     const maxW = Math.min(sw - f[0], (sh - f[1]) / ratio);
@@ -668,14 +845,19 @@ function onPan(g, kind) {
   if (state >= 3) {
     drag = null;
     saveFrame();
-    reassert(kind === "fp-resize" ? "resize-end" : "drag-end");
+    reassert(kind.indexOf("corner") > 0 || kind === "fp-resize" ? "resize-end" : "drag-end");
   }
 }
 function gestured(name, g) {
   if (name === "fp-pill") setPillButtons(!pillOpen);
   else if (name === "fp-trigger") toggleSidebar();
+  else if (name === "fp-backdrop") hideSidebar();
   else if (name === "fp-close") closePane();
   else if (name === "fp-min") minimizePane();
+  else if (name === "fp-edge-top" || name === "fp-edge-left") closePane();  // fullscreen
+  else if (name === "fp-edge-bottom" || name === "fp-edge-right" ||
+           name === "fp-area-bottom" || name === "fp-corner-2" ||
+           name === "fp-corner-3") minimizePane();                        // side-hang/min
   else if (name.indexOf("fp-pick-") === 0) {
     const bid = sidebarBids[Number(name.slice(8))];
     hideSidebar();
@@ -688,8 +870,26 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
   try { gestured(String(name), recognizer); } catch (e) { log("FlankPane gesture", String(name), String(e)); }
 });
 
-// Keep the pane foreground and the keyboard locked while it is up.
-if (typeof every === "function") every(3, () => reassert("keep-alive"));
+// Keep the pane foreground and the keyboard locked while it is up. Native
+// policy (FPHost FPRefresh/FPRecoverSidebarInput): the overlay window stays
+// alive across system surfaces at level 100 -- NC/CC/CoverSheet cover it
+// naturally, lockstate pulses never hide/minimize the host, and the hosted
+// page is never torn down by an interruption. Mirror that: reassert also
+// re-shows our window/pane if anything hid them while a pane is open.
+if (typeof every === "function") every(3, () => {
+  if (ui && enabled && openBid && !minimizedBid) {
+    ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
+  }
+  reassert("keep-alive");
+});
+hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
+  orig();
+  try {
+    const locked = has(self, "lockState") && Number(quiet(() => self.lockState())) !== 0;
+    if (locked) { if (sidebarShown) hideSidebar(); }
+    else if (hosted && !minimizedBid) reassertSoon("unlock");
+  } catch (e) { log("FlankPane lockstate:", String(e)); }
+});
 // Going home backgrounds every app, the hosted one too: re-foreground after.
 hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   orig();
