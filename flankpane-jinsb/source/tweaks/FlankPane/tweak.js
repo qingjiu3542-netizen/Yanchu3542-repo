@@ -1,8 +1,8 @@
 // FlankPane for jinsb (source tweak, v0.9.7) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
-// (opacity 0.4, up to 8 rows) of pinned/recent/running apps; screen-aspect pane
-// (PullOver system-takeover canvas, below); the scene is never resized;
+// (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 pane viewport over a full-screen canvas
+// (PullOver system-takeover, below); the scene is never resized;
 // window geometry remembered per bundle; minimize = close (native .30s shrink/fade
 // animation, then unhost), sidebar reopens it. No true-background minimize: writing
 // backgrounded/occluded scene state rebooted the phone on device (v0.6.2-v0.6.4).
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.1.1";
+const VERSION = "1.2.0";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -110,10 +110,10 @@ function appName(bid) {
 }
 
 // ---- geometry memory (RememberWindowGeometry, per bundle) ----
-function aspectRatio() {              // PullOver canvas: pane keeps SCREEN aspect
-  const [sw, sh] = screenSize();      // (travel x H*travel/W); any other ratio
-  return sh / sw;                     // means resizing the scene, which loses
-}                                     // system keyboard takeover (v0.9-v1.0.1)
+function aspectRatio() {              // Perez's pane: strict 9:16 viewport.
+  return 16 / 9;                      // The CANVAS stays full-screen (PullOver
+}                                     // takeover); only the visible window is
+                                      // 9:16, bottom-aligned crop (layout()).
 // Width is authoritative: height is always w * ratio, never truncated, so the
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
 function frameForWidth(x, y, w) {
@@ -141,9 +141,9 @@ function saveFrame() {
 function defaultFrame() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
   const pct = Math.min(98, Math.max(40, Number(pref("width")) || 88)) / 100;
-  // PullOver geometry, generalised by the width setting: content is
-  // travel x H*travel/W, right-flush (margin stays visible on the left,
-  // PullOver MARGIN=50 ~= width 88% on a 402pt screen), vertically centred.
+  // Width setting (% of screen width), right-flush like PullOver
+  // (MARGIN=50 ~= 88% on a 402pt screen), vertically centred; height is
+  // exactly w*16/9 (9:16), the full-screen canvas crops at the top.
   const w = sw * pct, h = w * ratio;
   return frameForWidth(sw - w, (sh - h) / 2, w);
 }
@@ -178,7 +178,7 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // Keyboard: PullOver Pro system takeover, transplanted (Perez: implement
 // mine from his). PullOver never resizes the scene: setForeground writes
 // fg/occluded only, the app stays on the FULL-SCREEN canvas (W x H), the
-// presentation view is scaled by travel/W into a screen-aspect pane, and
+// presentation view is scaled by paneW/W into the 9:16 pane viewport, and
 // the keyboard window's layer gets the SAME scale (plus the pane offset)
 // as never-ending animations. The app therefore receives the ordinary
 // full-screen keyboard frame and lifts its own input by keyH; displayed
@@ -187,7 +187,12 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // Every resized-canvas variant was falsified on device (v0.9.2-v1.0.1:
 // 414/402 canvas, displayConfiguration override, resident, kf=k -- iOS 27
 // keyboard does not dock to a derived canvas, input bar stayed covered).
-// Cost, accepted by Perez: the pane ratio is the SCREEN ratio, not 9:16.
+// Perez: 9:16 pane, PullOver takeover. The scaled full-screen canvas is
+// taller than the 9:16 pane (screen ratio > 16/9), so layout() bottom-
+// aligns it and the pane clips the top: input bar / keyboard stay visible
+// exactly as PullOver, the app's top (status/nav area) is cropped away.
+// Touch coordinates are unaffected: the presentation view itself carries
+// the offset, UIKit hit-testing follows the view geometry.
 // Generalisation vs PullOver's fixed pane: FlankPane's pane moves/resizes,
 // so fitKeyboard also writes translation.y (PullOver's centred pane needs
 // ty=0) and layout() refits while the keyboard is up; scale/tx/ty align
@@ -705,8 +710,16 @@ function layout() {
           "canvas", geo.canvasW + "x" + geo.canvasH,
           "scene frame", geo.sceneFrame.join(","),
           keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2]); appliedShift = 0;
-    hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // PullOver travel/W scale
+    // 9:16 viewport, bottom-aligned crop: scaled canvas height
+    // canvasH*k exceeds pane height; centre the view so its bottom is
+    // flush with the pane bottom (input bar visible, top cropped by
+    // pane clipsToBounds). Zero shift: keyboard events never move this.
+    const dispH = geo.canvasH * k, cropTop = Math.max(0, dispH - ch);
+    hosted.view.setCenter_([cw / 2, ch - dispH / 2]); appliedShift = 0;
+    hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // PullOver paneW/W scale
+    log("FlankPane: 9:16 viewport", Math.round(cw) + "x" + Math.round(ch),
+        "canvas", geo.canvasW + "x" + geo.canvasH, "scale", k.toFixed(3),
+        "bottom-aligned cropTop", Math.round(cropTop));
   }
   // Movable pane (PullOver's is fixed): keyboard left/bottom must follow
   // the pane while it is up. Constant fit, sig-guarded, no animation.
@@ -1822,4 +1835,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard PullOver system takeover: full-screen canvas, same scale, zero shift" + ")");
+    "keyboard PullOver system takeover: 9:16 viewport, full-screen canvas, bottom-aligned crop, same scale, zero shift" + ")");
