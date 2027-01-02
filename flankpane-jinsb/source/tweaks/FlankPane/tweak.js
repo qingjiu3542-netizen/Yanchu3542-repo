@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.3";
+const VERSION = "0.5.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -263,7 +263,7 @@ function fitKeyboard(win, sync) {
   if (sig === keysFit && keysLayer) return;   // already fitted (proxy identity untrusted)
   const from = keysValues || [1, 0, 0];       // identity before first fit
   keysFit = sig; keysValues = values;
-  // Sync (v0.5.3): on a keyboard will-change event we fit BEFORE orig runs,
+  // Sync (v0.5.4): on a keyboard will-change event we fit BEFORE orig runs,
   // animating only the keyboard layer from its current fit to the target
   // with the keyboard's own duration/curve -- native setKeyboardVisible:
   // moves in the will phase with UIKeyboardAnimationDuration/Curve and
@@ -491,8 +491,8 @@ function build() {
 
   // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
-  // Tap top = minimize (fvTopAction default 0), tap bottom = return to
-  // fullscreen (fvBottomAction default 1); pan on either drags the window.
+  // Tap top or bottom = minimize (Perez: minimize is closing the pane;
+  // the sidebar restores it); pan on either drags the window.
   // DebugWindowGestureAreas paints top purple / bottom orange 0.32 with a
   // 1pt border; normally near-clear black 0.012 -- NOT clearColor, because
   // the pass-through window lets touches fall through fully transparent
@@ -871,8 +871,7 @@ function onPan(g, kind) {
 function gestured(name, g) {
   if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
-  else if (name === "fp-area-top") minimizePane();    // native fvTopAction 0
-  else if (name === "fp-area-bottom") closePane();    // native fvBottomAction 1: fullscreen
+  else if (name === "fp-area-top" || name === "fp-area-bottom") minimizePane();
   else if (name.indexOf("fp-pick-") === 0) {
     const bid = sidebarBids[Number(name.slice(8))];
     hideSidebar();
