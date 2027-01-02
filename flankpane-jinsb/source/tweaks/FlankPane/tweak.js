@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -274,7 +274,12 @@ function keyboardGeometry() {
   const kf = k;  // native/PullOver: keyboard layer SAME scale as host view
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
-  const shift = 0; // native inputAvoidanceDisabled: no host shift, app lifts its own input
+  // v1.0.0 device log falsified system takeover even source-faithful:
+  // resident + canvas 402x714 + kf=k + shift 0, overlap 148-231, input
+  // bar still covered. iOS 27 does not dock keyboard to derived canvas.
+  // Restore fallback clearance 72*k (~57pt device, input-bar height),
+  // fp.shift sync + layout-switch freeze keep it from bouncing.
+  const shift = keyFrameH ? 72 * k : 0;
   return { ...c, keyH: keyFrameH, k, kf, shift, overlap,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
@@ -1980,4 +1985,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard native canvas: short edge = display short edge, kf=k, shift 0, system docks" + ")");
+    "keyboard native canvas 402-class, kf=k, fallback shift 72*k (system does not dock derived canvas)" + ")");
