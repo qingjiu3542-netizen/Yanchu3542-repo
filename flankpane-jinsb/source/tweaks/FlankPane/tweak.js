@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.20";
+const VERSION = "1.6.21";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1513,7 +1513,6 @@ const SETTING_ROWS = [
   { key: "triggerLength", title: "触发条长度", kind: "num", min: 40, max: 160, step: 4, def: 76, unit: "" },
   { key: "triggerThickness", title: "触发条厚度", kind: "num", min: 6, max: 24, step: 1, def: 12, unit: "" },
   { key: "sidebarCount", title: "侧栏应用数", kind: "num", min: 1, max: 8, step: 1, def: 8, unit: "" },
-  { key: "sidebarOpacity", title: "侧栏透明度", kind: "num", min: 0.1, max: 1, step: 0.05, def: 0.4, unit: "", pct: true },
   { key: "remember", title: "记住窗口位置", kind: "toggle", def: true },
   { key: "notificationPull", title: "通知下拉浮窗", kind: "toggle", def: true },
   { key: "debugTriggerArea", title: "调试触发区", kind: "toggle", def: false },
@@ -1554,7 +1553,7 @@ function applySettingSideEffects(key) {
     const r = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
     ui.pane.layer().setCornerRadius_(r);
   }
-  if ((key === "sidebarCount" || key === "sidebarOpacity" || key === "apps") && sidebarShown) {
+  if ((key === "sidebarCount" || key === "apps") && sidebarShown) {
     showSidebar();                       // refresh rail, then panel back on top
     ui.root.bringSubviewToFront_(ui.settingsPanel);
   }
@@ -2017,14 +2016,15 @@ function showSidebar(inPlace) {
   const h = Math.min(visible * 60 + 64 + sepExtra, sh - 16);   // icon area scrolls; landscape height caps the rail
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
-  const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
+  // No sidebar opacity setting: liquid glass is alpha 1 (Perez);
+  // non-liquid fallback keeps the native 0.4 material alpha.
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
   // Rebuilding the whole rail (glass, scroll, every row/icon/gesture
   // through the bridge) on every show hitched the first slide frames.
   // Content unchanged -> reuse the built rail and only animate.
   const railSig = [bids.join(","), sidebarDisabled.join(""), visible,
-                   opacity, sw, sh, sepExtra].join("|");
+                   sw, sh, sepExtra].join("|");
   const reuseRail = ui.sidebarSig === railSig && sidebarRows.length === bids.length &&
                     !!ui.sidebarScroll;
   if (reuseRail) {
@@ -2056,14 +2056,14 @@ function showSidebar(inPlace) {
   if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
     cls("UIBlurEffect").call("effectWithStyle:", 8)));   // systemMaterial-ish fallback
   if (blur) {
-    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : opacity);
+    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : 0.4);
     blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
     blur.setUserInteractionEnabled_(false);
     ui.sidebar.addSubview_(blur);
     ui.sidebar.setBackgroundColor_(color("clearColor"));
     log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
   } else {
-    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
+    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.75));
   }
   const railScroll = cls("UIScrollView").alloc().initWithFrame_([0, 0, w, h - 60]);
   quiet(() => railScroll.setShowsVerticalScrollIndicator_(false));
