@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.11";
+const VERSION = "1.6.12";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -664,35 +664,11 @@ function host(bid, scene) {
   pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
-  after(0.68, () => { if (hosted === hh) {
-    reassert("open");
-    // QQ black bottom: identical settings are diffed away, so QQ
-    // never relayouts from its full-screen/short layout into the
-    // 9:16 canvas (black band below its input bar, also on native
-    // iOS 16). 1pt toggle = two real transactions, final frame
-    // exact + display override re-derived, forcing QQ to recompute
-    // against the canvas height. After opening motion, pre-keyboard.
-    if (hh.bid === "com.tencent.mqq") qqRelayout(hh, 0.68);
-  } }); // after .58s opening: reassert mid-animation stutters
-  // QQ black bottom is racy (Perez: sometimes normal, sometimes
-  // black): one toggle at .68s lands before QQ finishes its own
-  // layout on slow/cold starts, and QQ then re-lays-out short.
-  // Retry the 1pt toggle at increasing delays so at least one
-  // lands after QQ settles; skip while keyboard is up (a scene
-  // resize then can drop the computed input lift, v1.3.5 lesson).
-  if (hh.bid === "com.tencent.mqq") {
-    [1.3, 2.2, 3.5].forEach(t => after(t, () => qqRelayout(hh, t)));
-  }
+  after(0.68, () => { if (hosted === hh) reassert("open"); }); // after .58s opening
   if (pendingNotifResponse && pendingNotifResponse.bid === bid)
     after(0.65, () => { try { submitNotifResponse(); }
                         catch (e) { log("FlankPane notif submit:", String(e)); } });
   return true;
-}
-function qqRelayout(h, delay) {
-  if (hosted !== h || h.bid !== "com.tencent.mqq") return;
-  if (keyFrameH) { log("FlankPane: QQ black-bottom relayout skipped (keyboard up) at", delay); return; }
-  log("FlankPane: QQ black-bottom relayout toggle at", delay);
-  forceSceneRelayout(true);
 }
 function reveal(h, waited) {          // black until first frame; contentState 2 = ready
   if (h !== hosted || !h.view) return;
@@ -1169,8 +1145,11 @@ function togglePin(bid) {
   pinned = was ? pinned.filter(x => x !== bid) : [bid, ...pinned].slice(0, 12);
   storePref("apps", pinned.join(","));
   log("FlankPane: sidebar", was ? "unpinned" : "pinned", bid, "saved apps=" + pinned.join(","));
-  if (sidebarShown) showSidebar();   // refresh order in place (no sidebar pin dot)
-  if (appPanelShown) showAppPanel(appSearchText);
+  // Refresh in place (Perez): adding from the four-grid panel must not
+  // replay the rail slide-in or rebuild/reset the panel (scroll/search
+  // kept, panel stays on top) -- it felt like reopening every time.
+  if (sidebarShown) showSidebar(true);
+  if (appPanelShown) showAppPanel(appSearchText, true);
 }
 // Sidebar layout (Perez photo): recent apps on top (2 when pinned apps
 // exist), a separator line, then pinned apps below. The app currently
@@ -1312,7 +1291,7 @@ function hideSettingsPanel() {
 }
 
 // ---- app panel (four-grid) ----
-let appPanelShown = false, appPanelBids = [], appSearchText = "", appSearchField = null, appSearchToken = 0;
+let appPanelShown = false, appPanelBids = [], appSearchText = "", appSearchField = null, appSearchToken = 0, appPanelScroll = null, appPanelScrollY = 0;
 function isRealAppId(bid) {
   // Only real launchable apps in the four-grid picker: reject extension /
   // widget / service bundle ids that allApplications also enumerates.
@@ -1530,13 +1509,41 @@ function appCell(parent, app, x, y, idx) {
   const hold = gesture("UILongPressGestureRecognizer", "fp-apppin-" + idx, cell);
   quiet(() => hold.setMinimumPressDuration_(0.45));
 }
-function showAppPanel(query) {
+// Liquid glass background (Perez: four-grid page must be liquid too,
+// like the sidebar rail): UIGlassEffect clear + interactive, blur
+// fallback, plain system background last resort. Returns true if liquid.
+function addGlassBackground(view, w, h, radius) {
+  let blur = quiet(() => {
+    const ge = cls("UIGlassEffect");
+    if (!ge || !has(ge, "effectWithStyle:")) return null;
+    const effect = ge.call("effectWithStyle:", 1);
+    if (!effect) return null;
+    quiet(() => effect.setInteractive_(true));
+    return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
+  });
+  const liquid = !!blur;
+  if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
+    cls("UIBlurEffect").call("effectWithStyle:", 8)));
+  if (!blur) return false;
+  blur.setFrame_([0, 0, w, h]); blur.setAlpha_(1);
+  blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(radius);
+  blur.setUserInteractionEnabled_(false);
+  view.addSubview_(blur);
+  view.setBackgroundColor_(color("clearColor"));
+  return liquid;
+}
+function showAppPanel(query, inPlace) {
   if (!build()) return;
   appSearchText = String(query || "");
   const [sw, sh] = screenSize();
   const w = Math.min(320, sw - 96), h = Math.round(sh * 0.74);
   const px = Math.max(8, sw - 64 - 8 - w - 12), py = Math.round((sh - h) / 2);
+  if (inPlace && appPanelScroll)
+    appPanelScrollY = Number((quiet(() => appPanelScroll.contentOffset()) || [0,0])[1]) || 0;
   each(ui.appPanel.subviews(), sub => sub.removeFromSuperview());
+  const panelLiquid = addGlassBackground(ui.appPanel, w, h, 28);
+  if (!panelLiquid) ui.appPanel.setBackgroundColor_(color("systemBackgroundColor").colorWithAlphaComponent_(0.97));
+  ui.appPanel.layer().setCornerRadius_(28);
   ui.appPanel.addSubview_(settingLabel("添加应用", [16, 12, 120, 28], 18, 0));
   // Settings gear lives inside the four-grid panel (Perez), not on rail.
   // Gear + label side by side (v1.6.2 gear overlapped the centred text):
@@ -1562,6 +1569,7 @@ function showAppPanel(query) {
   ui.appPanel.addSubview_(appSearchField);
   const scroll = cls("UIScrollView").alloc().initWithFrame_([0, 92, w, h - 92]);
   ui.appPanel.addSubview_(scroll);
+  appPanelScroll = scroll;
   const q = appSearchText.trim().toLowerCase();
   const all = allApps().filter(a => !q || a.name.toLowerCase().includes(q) ||
     a.bid.toLowerCase().includes(q));
@@ -1588,14 +1596,18 @@ function showAppPanel(query) {
   section("其他应用", otherApps);   // native FPOtherSection, shown not dropped
   if (!all.length) scroll.addSubview_(settingLabel("没有找到应用", [16, y + 8, 160, 24], 14, 0));
   quiet(() => scroll.setContentSize_([w, y + 16]));
+  if (inPlace) quiet(() => scroll.setContentOffset_([0, Math.max(0,
+    Math.min(appPanelScrollY, Math.max(0, y + 16 - (h - 92))))]));
   ui.appPanel.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.appPanel.setFrame_([px, py, w, h]);
   ui.window.bringSubviewToFront_(ui.appPanel);
   ui.appPanel.setHidden_(false);
   ui.window.setHidden_(false);
   appPanelShown = true;
-  log("FlankPane: app panel shown (four-grid add apps) system", sysApps.length,
+  log("FlankPane: app panel", inPlace ? "refreshed in place" : "shown",
+      "(four-grid add apps) system", sysApps.length,
       "user", userApps.length, "other", otherApps.length,
+      panelLiquid ? "liquid glass (UIGlassEffect style 1)" : "blur fallback",
       q ? "search " + q : "tap adds to sidebar");
   // Search without a delegate (pump-safe): poll the field while shown.
   const token = ++appSearchToken;
@@ -1639,7 +1651,7 @@ function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); 
 // blur at SidebarOpacity (0.4), 44pt icons at x=10 on 60pt rows, icon corner
 // 13 with a white .38 border, dim backdrop (0.10) tap-outside closes, no
 // auto-hide. Springs in from tucked +80 over .42s.
-function showSidebar() {
+function showSidebar(inPlace) {
   if (!build()) return;
   const sections = sidebarSections(), bids = sections.bids;
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
@@ -1763,6 +1775,7 @@ function showSidebar() {
   ui.backdrop.setUserInteractionEnabled_(true);
   ui.window.bringSubviewToFront_(ui.backdrop);
   ui.window.bringSubviewToFront_(ui.sidebar);
+  if (appPanelShown) ui.window.bringSubviewToFront_(ui.appPanel);
   ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
@@ -1771,9 +1784,11 @@ function showSidebar() {
   ui.backdrop.setAlpha_(1);
   clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
   clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
-  layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 10);
-  layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42, 10);
-  layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42, 10);
+  if (!inPlace) {   // in-place refresh: no slide-in replay (Perez)
+    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 10);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42, 10);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42, 10);
+  }
   sidebarShown = true;
   const token = sidebarToken;
   // Settle reassert: if the slide-in animation's model/presentation state
@@ -1790,6 +1805,7 @@ function showSidebar() {
     ui.backdrop.setAlpha_(1);
     ui.window.bringSubviewToFront_(ui.backdrop);
     ui.window.bringSubviewToFront_(ui.sidebar);
+    if (appPanelShown) ui.window.bringSubviewToFront_(ui.appPanel);
     log("FlankPane: sidebar settled x", railX, "right margin 8");
   } });
   log("FlankPane: sidebar shown recent", sections.recent.join(",") || "-",
