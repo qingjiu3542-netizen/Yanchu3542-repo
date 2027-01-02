@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.6.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.6.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -176,14 +176,13 @@ function canvasGeometry() {
   // scene origin is a respring suspect). Bottom alignment is what makes
   // overlap == keyH, and that is unchanged: sceneY = sh-canvasH >= 0 here,
   // sceneX only shifts the canvas sideways, never the vertical overlap.
-  // v0.5.9: scene frame must stay inside the screen. Canvas is 414 wide but
-  // the device screen is 402; writing a 414-wide scene frame in host's
-  // updateSettings is the respring suspect (log died right at the first
-  // FBScene updateSettings hook call). Clamp frame width to the screen;
-  // canvas/bounds/scale stay 414, bottom alignment (overlap) unchanged.
-  const sceneW = Math.min(canvasW, sw);
+  // v0.6.1: scene frame width == canvas width (414), origin x = 0, exactly
+  // as before the v0.5.9 width clamp. Clamping frame width to the screen
+  // (402) while bounds stayed 414 shifted content left with a black bar on
+  // the right (Perez photo). Frame [0,138,414,736] on device was fine.
+  const sceneW = canvasW;
   return { sw, sh, canvasW, canvasH, sceneW,
-           sceneX: Math.max(0, Math.min(Math.round((sw - sceneW) / 2), sw - sceneW)),
+           sceneX: 0,
            sceneY: Math.max(0, sh - canvasH) };
 }
 function keyboardGeometry() {
