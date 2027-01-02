@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.3";
+const VERSION = "0.8.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -712,7 +712,11 @@ function hideSidebar() {
     });
     const token = sidebarToken;
     after(0.34, () => { if (token === sidebarToken && ui && !sidebarShown) {
-      ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true); } });
+      ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
+      // Clear the tucked transform while hidden: leaving tx +80 in the
+      // model makes the next setFrame_ in showSidebar derive the centre
+      // from a transformed view, landing the rail ~80pt left of the edge.
+      ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]); } });
   } else ui.backdrop.setHidden_(true);
 }
 function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); }
@@ -759,6 +763,10 @@ function showSidebar() {
     sidebarRowFrames.push([railX + 10, railY + 10 + i * 60, 44, 44]);
     gesture("UITapGestureRecognizer", "fp-pick-" + i, row);
   });
+  // Frame is only well-defined with an identity transform (UIKit docs);
+  // reset any tucked tx left by a previous hide before positioning, so
+  // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
+  ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.sidebar.setFrame_([railX, railY, w, h]);
   ui.window.bringSubviewToFront_(ui.backdrop);
   ui.window.bringSubviewToFront_(ui.sidebar);
