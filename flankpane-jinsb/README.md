@@ -1,4 +1,4 @@
-# FlankPane for jinsb（插件源版 v0.3.5）
+# FlankPane for jinsb（插件源版 v0.3.6）
 
 FlankPane 浮窗从 iOS 16 RootHide（432）移植到 iOS 27 jinsb：**插件源形式**，未修改的 jinsb 就能装，不用 fork、不用重新编译 jinsb。行为和默认值按原生版 `FPPreferencesDefaults.h` / `FPSidebarPolicy.h`。
 
@@ -6,9 +6,9 @@ FlankPane 浮窗从 iOS 16 RootHide（432）移植到 iOS 27 jinsb：**插件源
 
 - 右侧触发条（默认 76×12，右下角，可调位置/长/厚）左滑或点按滑出侧栏：固定应用（设置里填 Bundle ID）或最近使用（默认 6 个，最多 8 个），透明度默认 0.4，点应用开窗
 - 9:16 竖窗（比例可调）；场景 frame 改成窗比例让应用重排版，不拉伸
-- 拖标题栏移动、拖右下角缩放、✕ 关闭、— 最小化（侧栏里带 ● 的就是最小化的，点它恢复）
+- 内容占满整个窗，顶部悬浮小药丸拖动移动、点开 — 最小化 / ✕ 关闭（侧栏里带 ● 的就是最小化的，点它恢复），拖右下角等比缩放
 - 窗口位置/大小按应用记忆；关窗恢复场景全屏 frame
-- 键盘：SBKeyboardFocusTarget 焦点锁（PullOver Pro 在旧版 jinsb 上验证过的路子），键盘全宽贴底，浮窗自动上移避让
+- 键盘：SBKeyboardFocusTarget 焦点锁（PullOver Pro 在旧版 jinsb 上验证过的路子），键盘缩放进浮窗贴底
 - 长按桌面图标「用浮窗打开」、设置里填 Bundle ID 开窗，两种模式都能用
 
 ## 兼容旧版 jinsb

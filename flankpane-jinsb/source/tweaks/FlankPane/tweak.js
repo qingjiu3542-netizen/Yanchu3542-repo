@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.5) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,13 +22,13 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.5";
+const VERSION = "0.3.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
-const BAR = 36;                       // title bar height
+const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
 let enabled = true;
-let ui = null;                        // { window, scene, target, trigger, sidebar, pane, bar, title, grip }
+let ui = null;                        // { window, scene, target, trigger, sidebar, pane, pill, grip }
 let sidebarBids = [], sidebarShown = false, sidebarToken = 0;
 let hosted = null;                    // { bid, scene, presenter, view, forward, keyboard }
 let openBid = null, minimizedBid = null, frontApp = null;
@@ -38,6 +38,8 @@ let openId = 0, made = 0, keyTop = null;
 let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signature
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
+let pillOpen = false, pillToken = 0;   // pill buttons expanded + auto-collapse token
+let keyFrameH = 0;                     // keyboard height in screen points, 0 = down
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -73,12 +75,12 @@ function aspectRatio() {              // content height / width for the chosen a
   const [sw, sh] = screenSize();
   return ratios[String(pref("aspect") || "9:16")] || sh / sw;
 }
-// Width is authoritative: height is always w * ratio + BAR, never truncated, so the
+// Width is authoritative: height is always w * ratio, never truncated, so the
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
 function frameForWidth(x, y, w) {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
-  w = Math.min(Math.max(Math.round(w), 160), sw, Math.round((sh - BAR) / ratio));
-  const h = Math.round(w * ratio) + BAR;
+  w = Math.min(Math.max(Math.round(w), 160), sw, Math.round(sh / ratio));
+  const h = Math.round(w * ratio);
   return [Math.round(Math.min(Math.max(x, 0), sw - w)),
           Math.round(Math.min(Math.max(y, 0), sh - h)), w, h];
 }
@@ -101,7 +103,7 @@ function defaultFrame() {
   const [sw, sh] = screenSize(), ratio = aspectRatio();
   const pct = Math.min(98, Math.max(40, Number(pref("width")) || 92)) / 100;
   // Width setting is a cap: the height budget caps it too, ratio stays exact.
-  const w = Math.min(sw * pct, (sh * 0.86 - BAR) / ratio);
+  const w = Math.min(sw * pct, sh * 0.86 / ratio);
   const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
   f[1] = Math.round(Math.min(sh * 0.16, sh - f[3]));
   return f;
@@ -136,7 +138,7 @@ function sceneOf(bid) {
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
 function sceneTargetH() {
   const [sw, sh] = screenSize();
-  return frame ? Math.round(sw * (frame[3] - BAR) / frame[2]) : sh;
+  return frame ? Math.round(sw * frame[3] / frame[2]) : sh;
 }
 function setForeground(scene, value) {
   safe("setForeground", () => {
@@ -177,8 +179,8 @@ function reassert(reason) {
     if (hosted.view) {
       if (!quiet(() => hosted.view.superview())) {
         log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
-        ui.pane.insertSubview_belowSubview_(hosted.view, ui.bar);
-        ui.pane.bringSubviewToFront_(ui.grip);
+        ui.pane.insertSubview_belowSubview_(hosted.view, ui.pill);
+        raiseChrome();
       }
       if (quiet(() => hosted.scene.contentState()) === 2 &&
           Number(quiet(() => hosted.view.alpha())) < 1)
@@ -283,8 +285,8 @@ function host(bid, scene) {
     view.call("setCurrentPresentationContext:", context);
   }
   view.call("setAlpha:", 0);
-  ui.pane.insertSubview_belowSubview_(view, ui.bar);
-  ui.pane.bringSubviewToFront_(ui.grip);
+  ui.pane.insertSubview_belowSubview_(view, ui.pill);
+  raiseChrome();
   layout();
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
@@ -356,7 +358,7 @@ function build() {
   win.setBackgroundColor_(color("clearColor"));
   if (typeof whenGone === "function") whenGone(win, "setHidden:", 1);
 
-  // Pane: title bar (drag, minimize, close), hosted view below, resize grip.
+  // Pane: content fills the whole ratio; floating pill on top, resize grip.
   const radius = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
   ui.pane = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
   ui.pane.setBackgroundColor_(color("systemBackgroundColor"));
@@ -368,20 +370,29 @@ function build() {
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
 
-  ui.bar = cls("UIView").alloc().initWithFrame_([0, 0, 300, BAR]);
-  ui.bar.setBackgroundColor_(color("secondarySystemBackgroundColor"));
-  ui.pane.addSubview_(ui.bar);
-  ui.title = cls("UILabel").alloc().initWithFrame_([12, 0, 200, BAR]);
-  ui.title.setFont_(cls("UIFont").boldSystemFontOfSize_(14));
-  ui.title.setTextColor_(color("labelColor"));
-  ui.bar.addSubview_(ui.title);
-  ui.minBtn = barButton("—", "fp-min");
-  ui.closeBtn = barButton("✕", "fp-close");
-  gesture("UIPanGestureRecognizer", "fp-move", ui.bar);
+  // Floating pill: drag to move, tap to expand minimize/close buttons.
+  ui.pill = cls("UIView").alloc().initWithFrame_([118, 8, PILL_W, PILL_H]);
+  ui.pill.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.35));
+  ui.pill.layer().setCornerRadius_(PILL_H / 2);
+  ui.pill.setClipsToBounds_(true);
+  const pillLine = cls("UIView").alloc().initWithFrame_([(PILL_W - 28) / 2, (PILL_H - 4) / 2, 28, 4]);
+  pillLine.setBackgroundColor_(color("whiteColor").colorWithAlphaComponent_(0.85));
+  pillLine.layer().setCornerRadius_(2);
+  pillLine.setUserInteractionEnabled_(false);
+  ui.pill.addSubview_(pillLine);
+  ui.pane.addSubview_(ui.pill);
+  gesture("UITapGestureRecognizer", "fp-pill", ui.pill);
+  gesture("UIPanGestureRecognizer", "fp-move", ui.pill);
+  ui.minBtn = pillButton("—", "fp-min");
+  ui.closeBtn = pillButton("✕", "fp-close");
 
-  ui.grip = cls("UIView").alloc().initWithFrame_([266, 366, 34, 34]);
-  ui.grip.setBackgroundColor_(color("tertiarySystemFillColor"));
-  ui.grip.layer().setCornerRadius_(10);
+  ui.grip = cls("UIView").alloc().initWithFrame_([270, 370, 30, 30]);
+  ui.grip.setBackgroundColor_(color("clearColor"));
+  const gripDot = cls("UIView").alloc().initWithFrame_([16, 16, 10, 10]);
+  gripDot.setBackgroundColor_(color("whiteColor").colorWithAlphaComponent_(0.35));
+  gripDot.layer().setCornerRadius_(5);
+  gripDot.setUserInteractionEnabled_(false);
+  ui.grip.addSubview_(gripDot);
   ui.pane.addSubview_(ui.grip);
   gesture("UIPanGestureRecognizer", "fp-resize", ui.grip);
 
@@ -404,17 +415,37 @@ function build() {
   log("FlankPane: window built", sw + "x" + sh);
   return true;
 }
-function barButton(text, name) {
-  const b = cls("UIView").alloc().initWithFrame_([0, 3, 36, 30]);
-  const label = cls("UILabel").alloc().initWithFrame_([0, 0, 36, 30]);
+function pillButton(text, name) {
+  const b = cls("UIView").alloc().initWithFrame_([0, 2, BTN, BTN]);
+  b.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.45));
+  b.layer().setCornerRadius_(BTN / 2);
+  b.setClipsToBounds_(true);
+  const label = cls("UILabel").alloc().initWithFrame_([0, 0, BTN, BTN]);
   label.setText_(text);
   label.setTextAlignment_(1);
-  label.setTextColor_(color("labelColor"));
+  label.setTextColor_(color("whiteColor"));
   label.setUserInteractionEnabled_(false);
   b.addSubview_(label);
-  ui.bar.addSubview_(b);
+  b.setHidden_(true);
+  ui.pane.addSubview_(b);
   gesture("UITapGestureRecognizer", name, b);
   return b;
+}
+function raiseChrome() {
+  if (!ui) return;
+  ui.pane.bringSubviewToFront_(ui.grip);
+  ui.pane.bringSubviewToFront_(ui.minBtn);
+  ui.pane.bringSubviewToFront_(ui.closeBtn);
+  ui.pane.bringSubviewToFront_(ui.pill);
+}
+function setPillButtons(open) {
+  pillOpen = !!open;
+  const token = ++pillToken;
+  if (ui) { ui.minBtn.setHidden_(!pillOpen); ui.closeBtn.setHidden_(!pillOpen); }
+  if (pillOpen) {
+    log("FlankPane: pill buttons shown");
+    after(3, () => { if (token === pillToken && pillOpen) setPillButtons(false); });
+  }
 }
 function layoutTrigger() {
   if (!ui) return;
@@ -430,16 +461,20 @@ function layout() {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
-  ui.bar.setFrame_([0, 0, w, BAR]);
-  ui.title.setFrame_([12, 0, Math.max(40, w - 96), BAR]);
-  ui.minBtn.setFrame_([w - 80, 3, 36, 30]);
-  ui.closeBtn.setFrame_([w - 42, 3, 36, 30]);
-  ui.grip.setFrame_([w - 34, h - 34, 34, 34]);
+  ui.pill.setFrame_([(w - PILL_W) / 2, 8, PILL_W, PILL_H]);
+  ui.minBtn.setFrame_([w / 2 - PILL_W / 2 - 6 - BTN, 2, BTN, BTN]);
+  ui.closeBtn.setFrame_([w / 2 + PILL_W / 2 + 6, 2, BTN, BTN]);
+  ui.grip.setFrame_([w - 30, h - 30, 30, 30]);
   if (hosted && hosted.view) {
-    const cw = w, ch = h - BAR, sceneH = Math.round(sw * ch / cw), k = cw / sw;
+    const cw = w, ch = h, sceneH = Math.round(sw * ch / cw), k = cw / sw;
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
     hosted.view.setBounds_([0, 0, sw, sceneH]);
-    hosted.view.setCenter_([cw / 2, BAR + ch / 2]);
+    // Keyboard avoidance: the app cannot see the scaled-in keyboard, so lift
+    // the content by the keyboard's height inside the pane (top crops away,
+    // the chat input ends up above the keyboard). layout() owns the shift,
+    // so reassert/resize/drag never fight it.
+    const shift = Math.min(keyFrameH * cw / sw, ch * 0.6);
+    hosted.view.setCenter_([cw / 2, ch / 2 - shift]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
 }
@@ -532,7 +567,7 @@ function openPane(bid) {
     recents.unshift(bid);
     if (typeof setPref === "function") setPref("recents", recents.slice(0, 8).join(","));
   });
-  ui.title.setText_(appName(bid));
+  setPillButtons(false);
   layout();
   ui.pane.setHidden_(false);
   ui.window.setHidden_(false);
@@ -544,6 +579,8 @@ function openPane(bid) {
 }
 function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
+  setPillButtons(false);
+  keyFrameH = 0;
   saveFrame();
   minimizedBid = openBid;
   endKeyboard();
@@ -563,10 +600,11 @@ function restorePane() {
   log("FlankPane: restored", openBid);
 }
 function closePane() {
+  setPillButtons(false);
   openId++;
   saveFrame();
   inTurn(unhost);
-  openBid = null; minimizedBid = null; keyTop = null;
+  openBid = null; minimizedBid = null; keyTop = null; keyFrameH = 0;
   if (ui) ui.pane.setHidden_(true);
   log("FlankPane: closed");
 }
@@ -582,19 +620,19 @@ function onPan(g, kind) {
     return;
   }
   if (!frame) return;
-  if (state === 1) { drag = { kind, f: frame.slice() }; return; }
+  if (state === 1) { drag = { kind, f: frame.slice() }; if (pillOpen) setPillButtons(false); return; }
   if (!drag || drag.kind !== kind) return;
   const t = g.translationInView_(ui.window);     // the only read a drag needs
   const [sw, sh] = screenSize(), f = drag.f;
   if (kind === "fp-move") {
     frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
-             Math.min(Math.max(f[1] + t[1], 0), sh - BAR), f[2], f[3]];
+             Math.min(Math.max(f[1] + t[1], 0), sh - 40), f[2], f[3]];
   } else {                            // resize keeps the aspect: dominant axis wins
     const ratio = aspectRatio();
     const dw = Math.abs(t[0]) >= Math.abs(t[1]) / ratio ? t[0] : t[1] / ratio;
-    const maxW = Math.min(sw - f[0], (sh - f[1] - BAR) / ratio);
+    const maxW = Math.min(sw - f[0], (sh - f[1]) / ratio);
     const w = Math.round(Math.min(Math.max(f[2] + dw, Math.min(160, maxW)), maxW));
-    frame = [f[0], f[1], w, Math.round(w * ratio) + BAR];
+    frame = [f[0], f[1], w, Math.round(w * ratio)];
   }
   layout();
   if (state >= 3) {
@@ -604,7 +642,8 @@ function onPan(g, kind) {
   }
 }
 function gestured(name, g) {
-  if (name === "fp-trigger") toggleSidebar();
+  if (name === "fp-pill") setPillButtons(!pillOpen);
+  else if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-close") closePane();
   else if (name === "fp-min") minimizePane();
   else if (name.indexOf("fp-pick-") === 0) {
@@ -696,6 +735,8 @@ hook("_UIKeyboardArbiterClientInputDestination",
            const f = info.keyboardPosition();
            const up = !!info.keyboardOnScreen() && !info.isFloating() && f && f[3] > 100;
            keyTop = up ? f[1] : null;
+           keyFrameH = up ? f[3] : 0;
+           layout();
            if (up) fitKeyboard();
            else after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
          }
