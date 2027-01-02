@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.9";
+const VERSION = "1.6.10";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -323,13 +323,13 @@ function keyboardGeometry() {
   // After lift: inputBottom - lift == kbTop exactly.
   const appLift = overlap * k;
   const inputBottom = paneBottom - appLift;
-  // QQ (com.tencent.mqq) photo v1.6.6: input row icons peek above
-  // kbTop but text field covered/crop -- QQ lifts less than overlap
-  // (its input bar sits a bar-height lower than WeChat's). Extra
-  // clearance one input-bar height, QQ only; WeChat flush unchanged.
-  const qqClearance = hosted && hosted.bid === "com.tencent.mqq" ? 58 * k : 0;
-  const lift = keyFrameH ? inputBottom - kbTop + qqClearance : 0;
-  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom, qqClearance,
+  // QQ black bottom (Perez, also native iOS 16): QQ lays its chat
+  // out short of the canvas bottom, leaving a black band and its
+  // input bar a bar-height above the canvas bottom. No QQ-only
+  // clearance (Perez: do not keep it) -- host() forces a scene
+  // relayout toggle for QQ so it recomputes against the canvas.
+  const lift = keyFrameH ? inputBottom - kbTop : 0;
+  return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
            sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
@@ -490,7 +490,7 @@ function forceSceneRelayout(toggle) {
       hosted.scene.call("updateSettings:withTransitionContext:", settings, null);
     } finally { updatingSettings = false; }
     log("FlankPane: scene relayout forced frame", target.join(","),
-        toggle ? "(1pt toggle, pre-keyboard)" : "(exact, settle)");
+        toggle ? "(1pt toggle)" : "(exact, settle)");
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
@@ -664,7 +664,19 @@ function host(bid, scene) {
   pendingBid = null;
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
-  after(0.68, () => { if (hosted === hh) reassert("open"); }); // after .58s opening: reassert mid-animation stutters
+  after(0.68, () => { if (hosted === hh) {
+    reassert("open");
+    // QQ black bottom: identical settings are diffed away, so QQ
+    // never relayouts from its full-screen/short layout into the
+    // 9:16 canvas (black band below its input bar, also on native
+    // iOS 16). 1pt toggle = two real transactions, final frame
+    // exact + display override re-derived, forcing QQ to recompute
+    // against the canvas height. After opening motion, pre-keyboard.
+    if (hh.bid === "com.tencent.mqq") {
+      log("FlankPane: QQ black-bottom relayout toggle");
+      forceSceneRelayout(true);
+    }
+  } }); // after .58s opening: reassert mid-animation stutters
   if (pendingNotifResponse && pendingNotifResponse.bid === bid)
     after(0.65, () => { try { submitNotifResponse(); }
                         catch (e) { log("FlankPane notif submit:", String(e)); } });
@@ -2595,7 +2607,7 @@ function applyKeyboardOutside(on, sync, keyWin, fitOnly) {
       "pane", frame.map(n => Math.round(n)).join(","),
       "shift", Math.round(geo.shift), "lift", Math.round(geo.lift),
       "appLift", Math.round(geo.appLift || 0),
-      "inputBottom", Math.round(geo.inputBottom || 0), "qqClearance", Math.round(geo.qqClearance || 0),
+      "inputBottom", Math.round(geo.inputBottom || 0),
       "kbTop", Math.round(geo.kbTop),
       "sync", dur.toFixed(2) + "s curve", curve);
   return true;
