@@ -265,56 +265,18 @@ function fitKeyboard(win, sync) {
   if (!layer) return;
   const values = [k, tx, ty];
   const sig = values.map(n => n.toFixed(2)).join("/");
-  if (!sync && sig === keysFit && keysLayer) return;  // steady re-fit dedupe only:
-  // a sync (will-change) fit always re-applies -- the second keyboard-up has
-  // the same signature, and the keyboard window/layer may be a fresh one
-  // that never got our animations (proxy identity is untrusted in pump).
-  // Native BeginFromCurrentState + travel compensation: the system slides
-  // the keyboard window a full keyH in screen points, but the app lifts its
-  // input only keyH*k (fitted scale). First up looked synced because the
-  // layer animated identity->fit; second up was from==to, so the keyboard
-  // travelled keyH while the input travelled keyH*k -- not together.
-  // Animate ty by keyH*(1-k) against the slide so the visual keyboard
-  // travels exactly keyH*k, same as the input, every time.
-  let from = keysValues || [1, 0, 0];         // identity before first fit
-  let to = values;
-  if (sync && sync.keyH > 0) {
-    const comp = sync.keyH * (1 - k);
-    if (sync.up) from = [k, tx, ty - comp];
-    else to = [k, tx, ty - comp];
-  }
-  keysFit = sig; keysValues = to;
-  // Sync (v0.5.4): on a keyboard will-change event we fit BEFORE orig runs,
-  // animating only the keyboard layer from its current fit to the target
-  // with the keyboard's own duration/curve -- native setKeyboardVisible:
-  // moves in the will phase with UIKeyboardAnimationDuration/Curve and
-  // BeginFromCurrentState, so input and keyboard travel together instead
-  // of the input catching up afterwards. Layout is never wrapped (0.4.0).
-  // A steady fit (open/drag/keep-alive) stays a never-ending constant.
-  const dur = sync ? Math.min(1, Math.max(0.05, Number(sync.duration) || 0.25)) : 1e9;
-  const curveName = { 0: "easeInEaseOut", 1: "easeIn", 2: "easeOut", 3: "linear" }
-    [sync ? Number(sync.curve) : -1];
-  // Curve 7 is the private system-keyboard curve (native passes it through
-  // (curve&7)<<16 to UIView). Mapping it to easeOut made the fitted keyboard
-  // drift a little against the input mid-flight. Its bezier approximation
-  // is cubic-bezier(0.38, 0.7, 0.125, 1); use those control points directly.
-  const keyboardCurve = sync && Number(sync.curve) === 7;
+  if (!sync && sig === keysFit && keysLayer) return;  // steady dedupe only;
+  // a will-change fit always re-applies (fresh keyboard layer may lack it).
+  // No sync animation (Perez: 不用动画): constant fit like PullOver, the
+  // system keyboard's own slide carries it, app syncs its input itself.
+  keysFit = sig; keysValues = values;
   KEY_PATHS.forEach((path, i) => {
     safe("keyboard fit", () => {
       const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-      a.call("setFromValue:", sync ? from[i] : to[i]);
-      a.call("setToValue:", to[i]);
-      a.call("setDuration:", dur);
+      a.call("setFromValue:", values[i]);
+      a.call("setToValue:", values[i]);
+      a.call("setDuration:", 1e9);
       a.call("setRemovedOnCompletion:", false);
-      if (sync) {
-        a.call("setFillMode:", "forwards");
-        const tf = keyboardCurve
-          ? quiet(() => cls("CAMediaTimingFunction").call(
-              "functionWithControlPoints::::", 0.38, 0.7, 0.125, 1))
-            || quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"))
-          : quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", curveName || "easeOut"));
-        if (tf) a.call("setTimingFunction:", tf);
-      }
       layer.call("addAnimation:forKey:", a, "flankpane." + path);
     });
   });
@@ -323,16 +285,7 @@ function fitKeyboard(win, sync) {
   keysLayer = layer;
   log("FlankPane: keyboard fitted scale", k.toFixed(3),
       "tx", Math.round(tx), "ty", Math.round(ty),
-      "pane", frame.map(n => Math.round(n)).join(","),
-      sync ? "sync " + dur.toFixed(2) + "s curve " + (sync.curve ?? 7) : "steady");
-  if (sync) {                          // settle into the never-ending constant,
-    const visual = keyboardVisualGeneration;   // generation-guarded like native:
-    after(dur + 0.05, () => {          // a stale timer from the previous
-      if (visual !== keyboardVisualGeneration) return;  // up/down must not
-      if (!hosted || minimizedBid) return;              // snap this transition
-      keysFit = ""; fitKeyboard();
-    });
-  }
+      "pane", frame.map(n => Math.round(n)).join(","), "constant");
 }
 function unfitKeyboard() {
   if (!keysLayer) return;
