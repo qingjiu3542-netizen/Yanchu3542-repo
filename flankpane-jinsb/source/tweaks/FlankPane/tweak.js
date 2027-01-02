@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.4";
+const VERSION = "0.5.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -44,6 +44,7 @@ let reassertToken = 0;                 // debounce for scene-settings reasserts
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let keyFrameH = 0, keyEstimated = false, lastAvoid = -1;  // keyboard height (screen pt), 0 = down
+let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -260,7 +261,10 @@ function fitKeyboard(win, sync) {
   if (!layer) return;
   const values = [k, tx, ty];
   const sig = values.map(n => n.toFixed(2)).join("/");
-  if (sig === keysFit && keysLayer) return;   // already fitted (proxy identity untrusted)
+  if (!sync && sig === keysFit && keysLayer) return;  // steady re-fit dedupe only:
+  // a sync (will-change) fit always re-applies -- the second keyboard-up has
+  // the same signature, and the keyboard window/layer may be a fresh one
+  // that never got our animations (proxy identity is untrusted in pump).
   const from = keysValues || [1, 0, 0];       // identity before first fit
   keysFit = sig; keysValues = values;
   // Sync (v0.5.4): on a keyboard will-change event we fit BEFORE orig runs,
@@ -334,6 +338,13 @@ function endKeyboard() {
   const lock = hosted.keyboard; hosted.keyboard = null;   // once only, re-entry safe
   safe("keyboard unlock", () => lock.invalidate());
   log("FlankPane: keyboard lock released");
+}
+// Keyboard state must not survive minimize/close/reopen: a stale lastKeyUp
+// (keyboard was up when the pane closed, down event arrived while unhosted)
+// deduped the next genuine up, so the second tap showed no keyboard.
+function resetKeyboardState() {
+  lastKeyUp = null; lastKeyH = 0; lastAvoid = -1;
+  keyFrameH = 0; keyEstimated = false; keyTop = null;
 }
 function host(bid, scene) {
   if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
@@ -769,7 +780,7 @@ function openPane(bid) {
 }
 function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
-  keyFrameH = 0;
+  resetKeyboardState();
   if (hosted) setForeground(hosted.scene, true, true);
   saveFrame();
   minimizedBid = openBid;
@@ -781,6 +792,7 @@ function minimizePane() {
 }
 function restorePane() {
   if (!minimizedBid || !hosted) return;
+  resetKeyboardState();
   minimizedBid = null;
   ui.pane.setHidden_(false);
   setChromeVisible(true);
@@ -796,7 +808,7 @@ function closePane() {
   openId++; pendingBid = null;
   saveFrame();
   inTurn(unhost);
-  openBid = null; minimizedBid = null; keyTop = null; keyFrameH = 0;
+  openBid = null; minimizedBid = null; resetKeyboardState();
   if (ui) { ui.pane.setHidden_(true); setChromeVisible(false); }
   log("FlankPane: closed");
 }
@@ -1005,7 +1017,6 @@ function parseFrame(v) {
   }
   return null;
 }
-let lastKeyUp = null, lastKeyH = 0;   // dedupe: switcher repeats up/down many times
 function logAvoid() {
   const geo = keyboardGeometry();
   if (geo.keyH === lastAvoid) return;
@@ -1028,7 +1039,7 @@ function keyboardAt(source, up, rawFrame, timing) {
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
       "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
       "sync", lastKeyTiming.duration.toFixed(2) + "s");
-  if (!hosted || minimizedBid) return;
+  if (!hosted || minimizedBid) { lastKeyUp = null; lastKeyH = 0; return; }
   lastKeyUp = !!up; lastKeyH = keyH;
   if (up) {
     keyFrameH = keyH;
