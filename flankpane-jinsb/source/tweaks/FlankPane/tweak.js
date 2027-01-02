@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.0";
+const VERSION = "0.8.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -454,100 +454,52 @@ function waitForScene(bid, id, attempt) {
   after(0.3, () => inTurn(() => waitForScene(bid, id, attempt + 1)));
 }
 
-// ---- motion (native FPAnimationPolicy / sidebar animator, layer-only) ----
-// Native: appearance .50s from scale .85 / alpha .84 / offset -34, damping .86
-// (FPAppearancePolicy; panel style initial velocity .60); minimize .30s
-// damping .86, opacity only retires in the last 30% (FPMotionOpacity);
-// sidebar UIViewPropertyAnimator spring in .42s / out .32s, damping .78,
-// tucked +80, backdrop alpha in step.
-// JS: CASpringAnimation on the pane/sidebar layer only -- never wrap layout()
-// in an animation (v0.4.0 did that and was worse on device). Spring params
-// from the native damping ratio zeta and nominal duration: mass 1,
-// omega = ln(1000)/(zeta*dur) so the envelope settles (~0.1% left) right at
-// dur, stiffness = omega^2, damping = 2*zeta*omega. Slight overshoot past
-// the target is the native spring feel easeOut could not give. If
-// CASpringAnimation is unavailable through the bridge, fall back to the old
-// easeOut CABasicAnimation so motion never just disappears.
-function layerAnim(view, key, path, from, to, dur) {
-  safe("layer anim", () => {
-    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
-    a.call("setFromValue:", from); a.call("setToValue:", to);
-    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
-    a.call("setFillMode:", "forwards");
-    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeOut"));
-    if (tf) a.call("setTimingFunction:", tf);
-    view.layer().call("addAnimation:forKey:", a, key);
+// ---- motion (PullOver-style, proven safe in pump mode) ----
+// v0.8.0 spring/keyframe layer animations are a reboot suspect on device,
+// so motion is back to what PullOver Pro ships: the old UIView
+// beginAnimations API (block-based animation can't be used from a script),
+// 0.3s, curve 2 (ease out), beginsFromCurrentState, animating model
+// alpha/transform only. Never wrap layout() in it (v0.4.0 did that and
+// was worse on device). CABasicAnimation remains only for the
+// never-ending keyboard fit, exactly as PullOver uses it.
+function animate(seconds, curve, change) {
+  const view = cls("UIView");
+  safe("animate", () => {
+    view.call("beginAnimations:context:", null, null);
+    try {
+      view.call("setAnimationDuration:", seconds);
+      view.call("setAnimationCurve:", curve);
+      view.call("setAnimationBeginsFromCurrentState:", true);
+      change();
+    } finally { view.call("commitAnimations"); }
   });
-}
-function springAnim(view, key, path, from, to, dur, zeta, velocity) {
-  let ok = false;
-  safe("spring anim", () => {
-    const omega = Math.log(1000) / (zeta * dur);
-    const a = cls("CASpringAnimation").call("animationWithKeyPath:", path);
-    if (!a) return;
-    a.call("setFromValue:", from); a.call("setToValue:", to);
-    a.call("setMass:", 1);
-    a.call("setStiffness:", Math.round(omega * omega * 10) / 10);
-    a.call("setDamping:", Math.round(2 * zeta * omega * 100) / 100);
-    a.call("setInitialVelocity:", velocity || 0);
-    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
-    a.call("setFillMode:", "forwards");
-    view.layer().call("addAnimation:forKey:", a, key);
-    ok = true;
-  });
-  if (!ok) layerAnim(view, key, path, from, to, dur);
-}
-// Native FPMotionOpacity: fully opaque until 70% of the travel, then fade.
-// A spring on opacity would fade from the first frame and overshoot below 0;
-// keyframes keep the card solid while it shrinks, retiring at the end.
-function lateFadeAnim(view, key, dur) {
-  let ok = false;
-  safe("late fade anim", () => {
-    const a = cls("CAKeyframeAnimation").call("animationWithKeyPath:", "opacity");
-    if (!a) return;
-    a.call("setValues:", [1, 1, 0]);
-    a.call("setKeyTimes:", [0, 0.7, 1]);
-    a.call("setDuration:", dur); a.call("setRemovedOnCompletion:", false);
-    a.call("setFillMode:", "forwards");
-    const tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:", "easeIn"));
-    if (tf) a.call("setTimingFunction:", tf);
-    view.layer().call("addAnimation:forKey:", a, key);
-    ok = true;
-  });
-  if (!ok) layerAnim(view, key, "opacity", 1, 0, dur);
-}
-function clearLayerAnims(view, keys) {
-  keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
 }
 function animatePaneIn() {
   if (!ui) return;
   paneClosing = false;
-  clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
-  ui.pane.setAlpha_(1);                  // undo minimize end-state before showing
-  const token = ++paneAnimToken;
-  springAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5, 0.86, 0.6);
-  springAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.5, 0.86, 0.6);
-  springAnim(ui.pane, "fp.appear.ty", "transform.translation.y", -34, 0, 0.5, 0.86, 0.6);
-  after(0.55, () => { if (token === paneAnimToken && ui)
-    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.opacity", "fp.appear.ty"]); });
+  ++paneAnimToken;
+  ui.pane.setTransform_([0.85, 0, 0, 0.85, 0, -34]);
+  ui.pane.setAlpha_(0.84);
+  animate(0.3, 2, () => {
+    ui.pane.setTransform_([1, 0, 0, 1, 0, 0]);
+    ui.pane.setAlpha_(1);
+  });
 }
-function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
+function animatePaneOut(done) {          // minimize: shrink + fade, .30s
   if (!ui) { done(); return; }
   const token = ++paneAnimToken;
   paneClosing = true;
-  springAnim(ui.pane, "fp.min.scale", "transform.scale", 1, 0.01, 0.3, 0.86, 0);
-  lateFadeAnim(ui.pane, "fp.min.opacity", 0.3);
+  animate(0.3, 2, () => {
+    ui.pane.setTransform_([0.01, 0, 0, 0.01, 0, 0]);
+    ui.pane.setAlpha_(0);
+  });
   after(0.32, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
-    // Native cancelPresentationAnimation hides the panel BEFORE resetting
-    // alpha/transform (inside a no-actions transaction). Clearing the layer
-    // animations first snapped the model back to alpha 1 / identity scale
-    // for one frame -- the minimize flash. Hide + pin alpha 0 first, only
-    // then clear animations and unhost; transform is never restored while
-    // visible.
+    // Hide before unhosting so teardown never flashes content; the model
+    // transform/alpha already sit at the end state (PullOver-style model
+    // animation), nothing snaps back while visible.
     ui.pane.setHidden_(true); setChromeVisible(false);
     ui.pane.setAlpha_(0);
-    clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
     done();
   });
 }
@@ -752,16 +704,17 @@ function hideSidebar() {
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
   if (!quiet(() => ui.sidebar.isHidden())) {
-    // native: spring out .32s damping .78 to tucked (+80), backdrop alpha
-    // in step, then hide both
-    springAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.32, 0.78, 0);
-    springAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.32, 0.78, 0);
-    springAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.32, 0.78, 0);
+    // PullOver-style: slide to tucked (+80) and fade backdrop, then hide
+    animate(0.3, 2, () => {
+      ui.sidebar.setTransform_([1, 0, 0, 1, 80, 0]);
+      ui.sidebar.setAlpha_(0);
+      ui.backdrop.setAlpha_(0);
+    });
     const token = sidebarToken;
-    after(0.34, () => { if (token === sidebarToken && ui && !sidebarShown) {
+    after(0.32, () => { if (token === sidebarToken && ui && !sidebarShown) {
       ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
-      clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-      clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]); } });
+      ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
+      ui.sidebar.setAlpha_(1); ui.backdrop.setAlpha_(1); } });
   } else ui.backdrop.setHidden_(true);
 }
 function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); }
@@ -815,15 +768,15 @@ function showSidebar() {
   ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
-  clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-  clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
-  springAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 0.78, 0);
-  springAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42, 0.78, 0);
-  springAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42, 0.78, 0);
-  const token = ++sidebarToken;
-  after(0.45, () => { if (token === sidebarToken && ui && sidebarShown) {
-    clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
-    clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]); } });
+  ui.sidebar.setTransform_([1, 0, 0, 1, 80, 0]);
+  ui.sidebar.setAlpha_(0);
+  ui.backdrop.setAlpha_(0);
+  animate(0.3, 2, () => {
+    ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
+    ui.sidebar.setAlpha_(1);
+    ui.backdrop.setAlpha_(1);
+  });
+  ++sidebarToken;
   sidebarShown = true;
   log("FlankPane: sidebar shown", bids.join(","));
 }
