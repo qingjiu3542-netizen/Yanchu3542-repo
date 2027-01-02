@@ -4,7 +4,7 @@
  "id": "com.yanchu.flankpane",
  "name": "FlankPane 浮窗",
  "section": "Windows",
- "version": "1.6.13",
+ "version": "1.6.14",
  "prefs": [
   {
    "key": "bundleId",

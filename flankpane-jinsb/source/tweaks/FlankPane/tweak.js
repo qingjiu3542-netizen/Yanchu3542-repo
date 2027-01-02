@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.13";
+const VERSION = "1.6.14";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -826,8 +826,11 @@ function animatePaneIn() {
   // Corner morph on the pane layer only: animating a cover's
   // cornerRadius too doubled the offscreen clip pass per frame; the
   // cover scales with the pane so its corners morph visually anyway.
+  // Corner morph finishes ahead of the scale settle on the soft spring
+  // (curve 10): the shape reads as the icon's radius early, then the
+  // overshoot only carries position/size (v1.6.14 animation polish).
   if (g.icon)
-    layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.58, 8);
+    layerAnim(ui.pane, "fp.appear.corner", "cornerRadius", cornerFrom, radius, 0.50, 10);
   log(g.icon ? "FlankPane: launch opening icon expand .58s scale " + g.scale.toFixed(3) +
         " corner morph " + cornerFrom + "->" + radius + " spring overshoot"
       : "FlankPane: launch opening corner pop .58s scale .01 from bottom-right spring overshoot");
@@ -850,11 +853,13 @@ function animatePaneOut(done) {          // minimize: shrink back to icon + fade
   if (g.icon) {
     layerAnim(ui.pane, "fp.min.tx", "transform.translation.x", 0, g.tx, 0.32, 9);
     layerAnim(ui.pane, "fp.min.ty", "transform.translation.y", 0, g.ty, 0.32, 9);
-    layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.32, 9);
+    layerAnim(ui.pane, "fp.min.corner", "cornerRadius", radius, cornerTo, 0.28, 9);
     log("FlankPane: minimize icon shrink .32s scale " + g.scale.toFixed(3) +
         " corner morph " + radius + "->" + cornerTo);
   }
-  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.32, 9);
+  // Fade completes before the shrink lands, so the last frames are
+  // motion-only instead of a visible ghost snapping into the icon.
+  layerAnim(ui.pane, "fp.min.opacity", "opacity", 1, 0, 0.24, 9);
   after(0.35, () => {
     if (token !== paneAnimToken || !ui) return;   // a newer open owns the pane
     // Hide before unhosting so teardown never flashes content; model
@@ -1205,6 +1210,35 @@ function sidebarSections() {
 }
 function sidebarApps() { return sidebarSections().bids; }
 
+// ---- panel motion (four-grid / settings) ----
+// Panels used to pop in/out instantly while everything around them
+// springs. Same safe family as the rail: layer-only CABasicAnimation,
+// soft-spring curve 10 in / anticipation curve 9 out, presentation
+// only. Only real hidden->shown / shown->hidden transitions animate:
+// in-place refresh, search re-render and settings +/- re-render must
+// never replay (Perez: adding an app must not reopen the panel).
+let appPanelAnimToken = 0, settingsAnimToken = 0;
+function animatePanelIn(view, key, dur) {
+  if (!view) return;
+  clearLayerAnims(view, [key + ".scale", key + ".ty", key + ".opacity"]);
+  view.setAlpha_(1);
+  layerAnim(view, key + ".scale", "transform.scale", 0.97, 1, dur, 10);
+  layerAnim(view, key + ".ty", "transform.translation.y", 14, 0, dur, 10);
+  layerAnim(view, key + ".opacity", "opacity", 0, 1, dur, 10);
+}
+function animatePanelOut(view, key, dur, tokenOk, done) {
+  if (!view) { done(); return; }
+  layerAnim(view, key + ".scale", "transform.scale", 1, 0.98, dur, 9);
+  layerAnim(view, key + ".ty", "transform.translation.y", 0, 8, dur, 9);
+  layerAnim(view, key + ".opacity", "opacity", 1, 0, dur, 9);
+  after(dur + 0.02, () => { if (tokenOk()) {
+    view.setHidden_(true);
+    clearLayerAnims(view, [key + ".scale", key + ".ty", key + ".opacity"]);
+    view.setAlpha_(1);                 // next show starts clean
+    done();
+  } });
+}
+
 // ---- settings (gear inside four-grid app panel) ----
 const SETTING_ROWS = [
   { key: "width", title: "浮窗宽度", kind: "num", min: 40, max: 98, step: 2, def: 92, unit: "%" },
@@ -1277,6 +1311,7 @@ function adjustSetting(i, action) {
 }
 function showSettingsPanel() {
   if (!build()) return;
+  const wasShown = settingsShown;
   const [sw, sh] = screenSize(), w = 280, rowH = 44;
   const h = 52 + SETTING_ROWS.length * rowH + 12;
   each(ui.settingsPanel.subviews(), sub => sub.removeFromSuperview());
@@ -1301,11 +1336,20 @@ function showSettingsPanel() {
   ui.settingsPanel.setHidden_(false);
   ui.window.setHidden_(false);
   settingsShown = true;
+  if (!wasShown) { settingsAnimToken++;
+    animatePanelIn(ui.settingsPanel, "fp.setpanel", 0.32); }
   log("FlankPane: settings panel shown (app panel gear)");
 }
 function hideSettingsPanel() {
+  const wasShown = settingsShown;
   settingsShown = false;
-  if (ui && ui.settingsPanel) ui.settingsPanel.setHidden_(true);
+  if (!ui || !ui.settingsPanel) return;
+  if (!wasShown || quiet(() => ui.settingsPanel.isHidden())) {
+    ui.settingsPanel.setHidden_(true); return;
+  }
+  const token = ++settingsAnimToken;
+  animatePanelOut(ui.settingsPanel, "fp.setpanel", 0.24,
+                  () => token === settingsAnimToken && !settingsShown, () => {});
 }
 
 // ---- app panel (four-grid) ----
@@ -1552,6 +1596,7 @@ function addGlassBackground(view, w, h, radius) {
 }
 function showAppPanel(query, inPlace) {
   if (!build()) return;
+  const wasShown = appPanelShown;
   appSearchText = String(query || "");
   const [sw, sh] = screenSize();
   const w = Math.min(320, sw - 96), h = Math.round(sh * 0.74);
@@ -1622,6 +1667,8 @@ function showAppPanel(query, inPlace) {
   ui.appPanel.setHidden_(false);
   ui.window.setHidden_(false);
   appPanelShown = true;
+  if (!wasShown && !inPlace) { appPanelAnimToken++;
+    animatePanelIn(ui.appPanel, "fp.apppanel", 0.36); }
   log("FlankPane: app panel", inPlace ? "refreshed in place" : "shown",
       "(four-grid add apps) system", sysApps.length,
       "user", userApps.length, "other", otherApps.length,
@@ -1638,10 +1685,17 @@ function showAppPanel(query, inPlace) {
   after(0.35, poll);
 }
 function hideAppPanel() {
+  const wasShown = appPanelShown;
   appPanelShown = false;
   appSearchToken++;
-  if (ui && ui.appPanel) ui.appPanel.setHidden_(true);
   quiet(() => appSearchField && appSearchField.resignFirstResponder());
+  if (!ui || !ui.appPanel) return;
+  if (!wasShown || quiet(() => ui.appPanel.isHidden())) {
+    ui.appPanel.setHidden_(true); return;
+  }
+  const token = ++appPanelAnimToken;
+  animatePanelOut(ui.appPanel, "fp.apppanel", 0.26,
+                  () => token === appPanelAnimToken && !appPanelShown, () => {});
 }
 function hideSidebar() {
   hideSettingsPanel();
@@ -1653,8 +1707,10 @@ function hideSidebar() {
     // .36s spring-anticipation out to tucked (+80), backdrop fades, then hide;
     // layer-only like v0.7.9, model geometry stays at the final frame
     layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.36, 9);
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.36, 9);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.36, 9);
+    // Dim and rail fade finish ahead of the slide: depth first, then
+    // the capsule leaves (v1.6.14; same curves, split durations only).
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.28, 9);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.28, 9);
     const token = sidebarToken;
     after(0.38, () => { if (token === sidebarToken && ui && !sidebarShown) {
       ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
@@ -1682,6 +1738,7 @@ function showSidebar(inPlace) {
   const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
+  lastRailHighlight = -2;
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
   // System Liquid Glass like App Library (UIGlassEffect clear style 1,
@@ -1804,8 +1861,8 @@ function showSidebar(inPlace) {
   clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
   if (!inPlace) {   // in-place refresh: no slide-in replay (Perez)
     layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 10);
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.42, 10);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.42, 10);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.30, 10);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.32, 10);
   }
   sidebarShown = true;
   const token = sidebarToken;
@@ -1837,6 +1894,7 @@ function sidebarRowFrame(i) {
   const off = ui && ui.sidebarScroll ? Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0 : 0;
   return [f[0], f[1] - off, f[2], f[3]];
 }
+let lastRailHighlight = -2;
 function highlightSidebarAt(point) {
   let hit = -1;
   if (point) sidebarRowFrames.forEach((base, i) => { const f = sidebarRowFrame(i);
@@ -1844,12 +1902,27 @@ function highlightSidebarAt(point) {
         point[1] >= f[1] && point[1] < f[1] + f[3]) hit = i;
   });
   if (hit >= 0 && sidebarDisabled[hit]) hit = -1;   // grey current app: no drag-select
+  const changed = hit !== lastRailHighlight;
   sidebarRows.forEach((row, i) => safe("rail highlight", () => {
-    // Highlight without layer border color: scale + alpha only.
+    // Highlight without layer border color: scale + alpha only. Model
+    // values land instantly (hit-testing/selection unchanged); on a
+    // hit change the presentation eases between them on the soft
+    // spring instead of snapping icon to icon during a drag-select.
     const sc = i === hit ? 1.14 : 1;
+    const prevSc = i === lastRailHighlight ? 1.14 : 1;
+    const alpha = sidebarDisabled[i] ? 0.45 : (hit < 0 || i === hit ? 1 : 0.55);
+    const prevAlpha = sidebarDisabled[i] ? 0.45 :
+      (lastRailHighlight < 0 || i === lastRailHighlight ? 1 : 0.55);
     row.setTransform_([sc, 0, 0, sc, 0, 0]);
-    row.setAlpha_(sidebarDisabled[i] ? 0.45 : (hit < 0 || i === hit ? 1 : 0.55));
+    row.setAlpha_(alpha);
+    if (changed && (sc !== prevSc || alpha !== prevAlpha)) {
+      if (sc !== prevSc)
+        layerAnim(row, "fp.rail.highlight.scale", "transform.scale", prevSc, sc, 0.18, 10);
+      if (alpha !== prevAlpha)
+        layerAnim(row, "fp.rail.highlight.opacity", "opacity", prevAlpha, alpha, 0.18, 10);
+    }
   }));
+  lastRailHighlight = hit;
   return hit;
 }
 
