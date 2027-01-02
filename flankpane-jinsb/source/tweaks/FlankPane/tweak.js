@@ -31,16 +31,19 @@
 // pans to the banner view/superviews never received touches on device,
 // v0.7.0-v0.7.2 -- the touch layer is another window/system gesture).
 // Native hooks BNContentViewController _handlePan: itself, so it never
-// blocks taps; the strip covers only the lower half (upper-half taps stay
-// native), a tap on the strip removes it at once so the next tap is
-// native, and it is removed on banner disappear / 6s timeout. Native
+// blocks taps; our strip does cover the banner, so a tap on it performs
+// the native action instead (dismiss + open the app full screen with the
+// notification response), while a pull-down floats it. The strip is
+// removed on banner disappear (signature match, not object identity --
+// pump proxies differ per access), lock/CC/CoverSheet, or an 8s cap so
+// a missed disappear can never leave level 2500 blocking top taps. Native
 // commit rule -- downward-
 // dominant pan released at >= 24pt -- dismisses the banner and opens that
 // app in the pane. Anything unrecognised just logs; banners stay native.
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.30";
+const VERSION = "1.6.31";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -136,7 +139,7 @@ let kbTransitioning = false, kbHandoffFrom = null, keysFitToken = 0; // shape ha
 let exactKeyWin = null, appliedShift = 0, appliedLift = 0;               // didPresent exact independent keyboard window (down check)
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
-let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
+let notifCaptureToken = 0, notifCaptureShown = false, notifCaptureShownAt = 0; // strip generation/state
 let lastLayoutSig = "";               // skip no-op layout: identity-reset sequence flashes in pump
 let currentOrientation = 1;           // native FPFrontmostOrientation result (1..4)
 let orientationNotification = 0;      // last SBMainWorkspace notification direction
@@ -2489,6 +2492,11 @@ if (typeof every === "function") every(3, () => {
     if (ui && enabled && openBid && !paneClosing) {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
+    // Capture-strip leak belt: the 8s timer is primary; if it was lost,
+    // keep-alive still clears a strip older than 9s (level 2500 top taps).
+    if (notifCaptureShown && notifCaptureShownAt &&
+        Date.now() - notifCaptureShownAt > 9000)
+      clearNotifCapture("capture stale keep-alive");
     reassert("keep-alive");
     scheduleOrientation("keep-alive"); // v1.6.19 periodic recheck
     // Present-only apps may never send a down event: if the EXACT
@@ -2514,7 +2522,7 @@ hook("SBLockStateAggregator", "_updateLockState", (self, orig) => {
   orig();
   try {
     const locked = has(self, "lockState") && Number(quiet(() => self.lockState())) !== 0;
-    if (locked) { if (sidebarShown) hideSidebar(); }
+    if (locked) { if (sidebarShown) hideSidebar(); clearNotifCapture("lock"); }
     else if (hosted) reassertSoon("unlock");
   } catch (e) { log("FlankPane lockstate:", String(e)); }
 });
@@ -2735,6 +2743,34 @@ function bannerFrameInWindow(view) {
     return null;
   return f.map(n => Math.round(n));
 }
+function notifSignature(presentable, bid) {
+  // Pump proxy identity differs per access, so disappear/retry matching
+  // must not rely on === presentable. Signature = bid + request id +
+  // thread, whichever the request exposes (guarded reads only).
+  const req = notifRequestOf(presentable);
+  const id = req && has(req, "identifier") ? quiet(() => req.identifier()) : null;
+  const original = req && has(req, "userNotification")
+    ? quiet(() => req.userNotification()) : null;
+  const content = original && has(original, "request")
+    ? quiet(() => { const r = original.request();
+                    return r && has(r, "content") ? r.content() : null; }) : null;
+  const thread = content && has(content, "threadIdentifier")
+    ? quiet(() => content.threadIdentifier()) : null;
+  return { bid: bid || notifBundleId(presentable) || "",
+           id: id ? String(id) : "", thread: thread ? String(thread) : "" };
+}
+function notifSignatureMatches(a, b) {
+  if (!a || !b) return false;
+  if (a.id && b.id) return a.id === b.id && (!a.bid || !b.bid || a.bid === b.bid);
+  if (a.thread && b.thread) return a.thread === b.thread && a.bid === b.bid;
+  // No distinguishing detail on one side: same app (or unreadable) counts
+  // as the same banner -- clearing is the safe failure mode for the strip.
+  return !a.bid || !b.bid || a.bid === b.bid;
+}
+function clearNotifCapture(reason) {
+  notifBanner = null;
+  hideNotifCapture(reason);
+}
 function hideNotifCapture(reason) {
   notifCaptureToken++;
   if (!ui || !ui.notifCapture) return;
@@ -2759,25 +2795,54 @@ function showNotifCapture(view, reassert) {
   ui.window.setHidden_(false);
   ui.window.setWindowLevel_(2500);      // above the banner window, only while up
   ui.window.bringSubviewToFront_(ui.notifCapture);
-  ++notifCaptureToken;
-  // No timeout (v0.7.5): strip stays until the banner disappears (disappear
-  // hook removes it) or the pull commits.
+  const token = ++notifCaptureToken;
+  notifCaptureShownAt = Date.now();
+  // Hard cap (v1.6.31): v0.7.5 removed the timeout and relied solely on
+  // the disappear hook matching presentable identity; a missed/mismatched
+  // disappear left the strip at level 2500 blocking top taps forever.
+  // Banners auto-dismiss well before 8s, so the cap only fires on a leak.
+  after(8, () => { try {
+    if (token === notifCaptureToken && notifCaptureShown)
+      clearNotifCapture("capture timeout 8s");
+  } catch (e) { log("FlankPane banner timeout:", String(e)); } });
   log("FlankPane: notification capture strip", strip.join(","),
       bf ? "(banner " + bf.join(",") + ")" : "(fallback rect)", "level 2500",
       reassert ? "(reassert)" : "");
   return true;
 }
 function onNotifTap() {
-  // Tap is ignored (v0.7.5): removing the strip on tap made the next pull
-  // miss. Strip stays for the pull; banner tap itself is lost while up.
-  log("FlankPane: notification capture tap ignored; pull down to float");
+  // Perez: banner tap must stay native. The strip covers the whole
+  // banner, so ignoring taps (v0.7.5) killed the native banner tap.
+  // A tap now does what native does: dismiss the banner and open the
+  // app full screen carrying the notification response; only a
+  // pull-down floats it in the pane.
+  if (!notifBanner) { hideNotifCapture("stale tap"); return; }
+  const bid = notifBanner.bid, destination = notifBanner.destination,
+        presentable = notifBanner.presentable, payload = notifBanner.payload;
+  clearNotifCapture("native tap");
+  log("FlankPane: notification native tap", bid, "-- opening full screen");
+  pendingNotifResponse = { bid, context: buildNotifContext(payload),
+                           url: payload ? payload.url : null, fullscreen: true };
+  dismissBanner(destination, presentable);
+  hideSidebar();
+  if (hosted && hosted.bid === bid) { submitNotifResponse(); return; }
+  if (hosted) closePane();
+  safe("notification native launch", () =>
+    app().call("launchApplicationWithIdentifier:suspended:", bid, false));
+  // Deliver the response once the full-screen scene exists (cold launch
+  // may need the second attempt); submit clears pending on success.
+  [0.65, 1.4].forEach(delay => after(delay, () => {
+    try { if (pendingNotifResponse && pendingNotifResponse.bid === bid)
+            submitNotifResponse(); }
+    catch (e) { log("FlankPane notif tap submit:", String(e)); } }));
 }
 function onBannerAppear(destination, presentable) {
   if (readPref("notificationPull") === false) return;
   const bid = notifBundleId(presentable);
   if (!bid) { log("FlankPane: notification banner, no bundle id read; leaving native"); return; }
   if (!build()) return;
-  notifBanner = { bid, destination, presentable,
+  const signature = notifSignature(presentable, bid);
+  notifBanner = { bid, destination, presentable, signature,
                   payload: captureNotifPayload(presentable, bid) };
   const found = bannerViewOf(destination, presentable);
   log("FlankPane: notification banner", bid,
@@ -2790,7 +2855,7 @@ function onBannerAppear(destination, presentable) {
   // whether or not the view was found at appear.
   [0.1, 0.3].forEach(delay => after(delay, () => {
     try {
-      if (!notifBanner || notifBanner.presentable !== presentable) return;
+      if (!notifBanner || !notifSignatureMatches(notifBanner.signature, signature)) return;
       const retry = bannerViewOf(destination, presentable);
       showNotifCapture(retry.view || found.view, true);
     } catch (e) { log("FlankPane banner retry:", String(e)); }
@@ -2865,16 +2930,20 @@ function buildNotifContext(payload) {
 function submitNotifResponse() {
   const pending = pendingNotifResponse;
   if (!pending) return;
-  if (!hosted || hosted.bid !== pending.bid) {
-    log("FlankPane: notification response not submitted (pane not hosting",
+  // Pane pull delivers to the hosted scene; native tap delivers to the
+  // full-screen scene once it exists (same unchanged-settings transaction).
+  const scene = (hosted && hosted.bid === pending.bid) ? hosted.scene
+    : (pending.fullscreen ? sceneOf(pending.bid) : null);
+  if (!scene) {
+    log("FlankPane: notification response not submitted (no scene for",
         pending.bid + ")"); return;
   }
   pendingNotifResponse = null;
   if (pending.context) {
     const ok = quiet(() => {
-      const settings = hosted.scene.settings().mutableCopy();
+      const settings = scene.settings().mutableCopy();
       updatingSettings = true;
-      try { hosted.scene.call("updateSettings:withTransitionContext:", settings, pending.context); }
+      try { scene.call("updateSettings:withTransitionContext:", settings, pending.context); }
       finally { updatingSettings = false; }
       return true;
     });
@@ -3025,8 +3094,14 @@ hook("SBNotificationBannerDestination", "presentableDidAppearAsBanner:",
 hook("SBNotificationBannerDestination", "presentableDidDisappearAsBanner:withReason:",
      (self, orig, presentable, reason) => {
        orig(presentable, reason);
-       try { if (notifBanner && notifBanner.presentable === presentable) {
-               notifBanner = null; hideNotifCapture("banner disappeared"); } }
+       try {
+         if (!notifBanner) hideNotifCapture("banner disappeared (stale strip)");
+         else if (notifBanner.presentable === presentable ||
+                  notifSignatureMatches(notifBanner.signature,
+                                        notifSignature(presentable)))
+           clearNotifCapture("banner disappeared");
+         else log("FlankPane: banner disappeared for another notification; strip kept");
+       }
        catch (e) { log("FlankPane banner disappear:", String(e)); }
      });
 // Control Center / Notification Center coming up: the pane window (level 100)
@@ -3034,6 +3109,7 @@ hook("SBNotificationBannerDestination", "presentableDidDisappearAsBanner:withRea
 // they dismiss -- unlike PullOver, which closes. Just park the sidebar so it
 // is not left hanging open behind them (hooks PullOver proved on 2.1.1).
 function systemOverlayWillPresent(what) {
+  clearNotifCapture(what + " presenting");
   if (sidebarShown) { hideSidebar(); log("FlankPane:", what, "presenting; sidebar parked, pane stays underneath"); }
 }
 hook("SBControlCenterController", "_willPresent", (self, orig) => {
