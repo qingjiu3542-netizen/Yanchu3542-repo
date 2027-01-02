@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.3) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.4) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.3";
+const VERSION = "0.7.4";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -1188,6 +1188,67 @@ function onBannerAppear(destination, presentable) {
     } catch (e) { log("FlankPane banner retry:", String(e)); }
   });
 }
+
+// Native FPNotificationFloat dismiss: receiver is the banner's parent
+// controller (owner of topPresentables, FPNCTop), NOT necessarily the
+// SBNotificationBannerDestination from the appear hook, and animated is
+// false with reason/userInfo nil (FPNCRetireBanner). v0.7.3 called it on
+// the destination with animated=1: pane opened, banner stayed. Walk the
+// parentViewController chains, prefer the topPresentables owner, resolve
+// the presentable argument from its topPresentables, animated=0, then
+// fall back through guarded alternative selectors. Log every attempt.
+function dismissBanner(destination, presentable) {
+  const vc = has(presentable, "notificationViewController")
+    ? quiet(() => presentable.notificationViewController()) : null;
+  const candidates = [];
+  const addChain = start => {
+    let cur = start;
+    for (let i = 0; cur && i < 8; i++) {
+      if (!candidates.includes(cur)) candidates.push(cur);
+      cur = has(cur, "parentViewController")
+        ? quiet(() => cur.parentViewController()) : null;
+    }
+  };
+  addChain(presentable); addChain(vc);
+  if (destination && !candidates.includes(destination)) candidates.push(destination);
+  const topOf = recv => {
+    const tops = has(recv, "topPresentables")
+      ? quiet(() => recv.topPresentables()) : null;
+    let last = null;
+    each(tops, item => { last = item; });
+    return last;
+  };
+  // Owner of topPresentables first (native receiver), destination last.
+  candidates.sort((a, b) =>
+    (has(b, "topPresentables") ? 1 : 0) - (has(a, "topPresentables") ? 1 : 0));
+  const attempts = [
+    ["_dismissPresentable:withReason:animated:userInfo:",
+     p => [p, null, 0, null]],
+    ["dismissPresentable:withReason:animated:userInfo:",
+     p => [p, null, 0, null]],
+    ["_dismissPresentable:withReason:animated:",
+     p => [p, null, 0]],
+    ["_removePresentable:withReason:animated:",
+     p => [p, null, 0]],
+    ["removePresentable:withReason:animated:",
+     p => [p, null, 0]],
+  ];
+  let done = false;
+  for (const recv of candidates) {
+    if (done) break;
+    const arg = topOf(recv) || presentable;
+    for (const [sel, args] of attempts) {
+      if (!has(recv, sel)) continue;
+      const ok = quiet(() => { recv.call(sel, ...args(arg)); return true; });
+      log("FlankPane: notification dismiss", sel, "on", classNameOf(recv),
+          ok ? "called" : "threw");
+      if (ok) { done = true; break; }
+    }
+  }
+  if (!done) log("FlankPane: notification dismiss no receiver/selector found",
+                 "(candidates", candidates.length + ")");
+  return done;
+}
 let notifPullLoggedDy = -999;
 function onNotifPull(g) {
   const state = Number(quiet(() => g.state()));   // 1 began 2 changed 3 ended 4 cancelled 5 failed
@@ -1195,7 +1256,7 @@ function onNotifPull(g) {
   const view = has(g, "view") ? quiet(() => g.view()) : null;
   const t = quiet(() => g.translationInView_(view)) || [0, 0];
   const x = Number(t[0]) || 0, y = Number(t[1]) || 0;
-  // Diagnostics (v0.7.3): v0.7.1's pull never fired on device with no log
+  // Diagnostics (v0.7.4): v0.7.1's pull never fired on device with no log
   // at all, so every phase logs -- began/ended/cancelled always, changed
   // only when dy moves >= 12pt since the last log (no log spam).
   if (state === 1) { notifPullLoggedDy = y;
@@ -1220,12 +1281,7 @@ function onNotifPull(g) {
   notifBanner = null;
   hideNotifCapture("pull-down commit");
   log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
-  // Dismiss the banner first (native _dismissPresentable:withReason:
-  // animated:userInfo:), then open after a settle tick so presenter
-  // teardown/creation never share a turn with the banner animation.
-  if (destination && presentable && has(destination, "_dismissPresentable:withReason:animated:userInfo:"))
-    quiet(() => destination.call("_dismissPresentable:withReason:animated:userInfo:",
-                                 presentable, null, 1, null));
+  dismissBanner(destination, presentable);
   hideSidebar();
   after(0.15, () => { try { openPane(bid); }
                       catch (e) { log("FlankPane notif open:", String(e)); } });
