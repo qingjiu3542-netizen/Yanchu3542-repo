@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.2";
+const VERSION = "1.3.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -357,6 +357,29 @@ function setForeground(scene, value, quietLog) {
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
+  });
+}
+// Force one scene-settings transaction even when values already match:
+// Douyin's comment sheet kept laying out against the 9:16 canvas height
+// after the typing switch (video crushed to a thumbnail, comment/input
+// full width) because the app never relaid out for the full-screen
+// frame. Re-sending the final frame/display at handoff settle makes
+// the app recompute against the real canvas height.
+function forceSceneRelayout() {
+  if (!hosted) return;
+  safe("force scene relayout", () => {
+    const current = hosted.scene.settings();
+    const settings = current.mutableCopy();
+    settings.setForeground_(true);
+    if (has(settings, "setBackgrounded:")) settings.setBackgrounded_(false);
+    if (has(settings, "setOccluded:")) settings.setOccluded_(false);
+    if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
+    if (has(settings, "setFrame:")) settings.setFrame_(sceneTargetFrame());
+    applyDisplayOverride(settings, current);
+    updatingSettings = true;
+    try { hosted.scene.call("updateSettings:withTransitionContext:", settings, null); }
+    finally { updatingSettings = false; }
+    log("FlankPane: scene relayout forced frame", sceneTargetFrame().join(","));
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
@@ -1804,7 +1827,8 @@ function setKeyboardFull(on, sync, keyWin) {
     // 9:16 canvas (didPresent path) need one settled reassert against
     // the final scene + constant keyboard fit to lift against the
     // full-screen reference. No-op when nothing drifted.
-    if (hosted && frame) { setForeground(hosted.scene, true, true);
+    if (hosted && frame) { forceSceneRelayout();
+      lastLayoutSig = ""; layout();   // bounds/centre/scale reassert, final canvas
       fitKeyboard(null, null, true);
       log("FlankPane: keyboard handoff settled", on ? "full-screen" : "9:16"); }
   });
