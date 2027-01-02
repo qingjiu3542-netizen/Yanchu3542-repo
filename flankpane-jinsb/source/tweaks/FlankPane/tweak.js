@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.19";
+const VERSION = "1.6.20";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1163,7 +1163,13 @@ function build() {
   // follows the foreground orientation; everything lives under it.
   ui.root = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
   ui.root.setBackgroundColor_(color("clearColor"));
-  ui.root.addSubview_(ui.root);
+  // Root itself must stay touch-transparent (only subviews hit); the
+  // trigger/areas opt back in via hitTestsAsOpaque. v1.6.19 added root
+  // to ITSELF instead of the window, so the whole overlay (trigger
+  // included) was never in the window and nothing could be swiped out.
+  quiet(() => { const l = ui.root.layer();
+    if (l && has(l, "setHitTestsAsOpaque:")) l.setHitTestsAsOpaque_(false); });
+  win.addSubview_(ui.root);
   win.setWindowLevel_(100);                        // native FPOverlay level: above apps,
                                                    // below CC/NC/CoverSheet (keyboard is its
                                                    // own window, fitted by layer scale)
