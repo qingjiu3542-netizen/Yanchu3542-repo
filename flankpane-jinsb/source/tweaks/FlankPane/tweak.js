@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.5.1) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.5.2) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.5.1";
+const VERSION = "0.5.2";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -138,54 +138,65 @@ function sceneOf(bid) {
 }
 // null while the app has no process yet. Locking the keyboard to nothing ends SpringBoard.
 const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targetForFBScene:", scene));
-// Keyboard avoidance, rebuilt from the native mechanism. Native: the app
-// lives on a fixed logical canvas (414x736), the system owns keyboard
-// geometry inside that canvas (FPSceneSetKeyboardDock only stores the host
-// preference), setKeyboardVisible: only relayouts the viewport once per
-// state change, and the app itself lifts only its input bar. JS canvas:
-// scene width = screen width, scene height = base (pane ratio), displayed
-// at scale k = paneW/sw. The app receives the full-screen keyboard frame
-// (top = sh-keyH) and lifts its input by the overlap with the canvas,
-// overlap = max(0, base-(sh-keyH)) scene points = overlap*k on screen.
-// The fitted keyboard is keyH*k tall on screen, so the shortfall the app
-// cannot know about is shift = keyH*k - overlap*k; moving the hosted view
-// up by exactly that puts the input flush above the fitted keyboard while
-// the nav bar moves only by the shortfall (not the whole keyboard). The
-// scene frame never changes for the keyboard (no extension, no relayout
-// flash); repeated up/down events are dropped by the state check in
-// keyboardAt, mirroring native duplicate will/did handling.
-function keyboardGeometry() {
-  const [sw, sh] = screenSize();
-  if (!frame) return { keyH: 0, k: 1, shift: 0, base: sh, sceneH: sh };
-  const base = Math.round(sw * frame[3] / frame[2]);
-  const k = frame[2] / sw;
-  const overlap = Math.min(keyFrameH, Math.max(0, base - (sh - keyFrameH)));
-  const shift = Math.max(0, Math.round((keyFrameH - overlap) * k));
-  return { keyH: keyFrameH, k, shift, base, sceneH: base };
+// Keyboard avoidance: only the input bar moves, never the whole page.
+// PullOver keeps the scene at full-screen size and fits the keyboard layer
+// with the same scale/offset as the presentation view, so the app -- which
+// receives the full-screen keyboard frame -- lifts only its input by the
+// full overlap. Native FlankPane instead puts the app on a fixed logical
+// canvas (414x736 for 9:16; short edge 414, long edge by ratio), the system
+// owns keyboard geometry in that canvas (FPSceneSetKeyboardDock only stores
+// the host preference), and setKeyboardVisible: relayouts the viewport once
+// per state change while the app scrolls/lifts only its input.
+//
+// JS combines both: fixed canvas (414x736 at 9:16), view scale
+// k = paneW/canvasW, keyboard layer fitted at the SAME k (not paneW/screenW)
+// and bottom-flush with the pane. The scene frame is bottom-aligned with
+// the screen (sceneY = sh-canvasH, sceneX centred), so the keyboard frame
+// the app receives overlaps the canvas by the full keyH:
+//   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
+// The app therefore lifts its input keyH canvas points = keyH*k on screen,
+// exactly the fitted keyboard height (keyH*k). Input sits flush above the
+// keyboard, nav bar and chat content stay put, shift = 0, and the scene
+// frame never changes for the keyboard (no relayout, no flash). Repeated
+// up/down events are dropped by the state check in keyboardAt, mirroring
+// native duplicate will/did handling.
+function canvasGeometry() {
+  const [sw, sh] = screenSize(), ratio = aspectRatio();
+  const canvasW = ratio >= 1 ? 414 : Math.round(414 / ratio);
+  const canvasH = ratio >= 1 ? Math.round(414 * ratio) : 414;
+  return { sw, sh, canvasW, canvasH,
+           sceneX: Math.round((sw - canvasW) / 2), sceneY: sh - canvasH };
 }
-function sceneTargetH() { return keyboardGeometry().sceneH; }
+function keyboardGeometry() {
+  const c = canvasGeometry();
+  const k = frame ? frame[2] / c.canvasW : 1;
+  const overlap = Math.min(keyFrameH,
+    Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
+  return { ...c, keyH: keyFrameH, k, shift: 0, overlap,
+           sceneFrame: [c.sceneX, c.sceneY, c.canvasW, c.canvasH] };
+}
+function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
 function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
     const [sw, sh] = screenSize();
-    const sceneH = value ? sceneTargetH() : sh;
+    const target = value ? sceneTargetFrame() : [0, 0, sw, sh];
     const curFg = has(current, "isForeground") ? !!current.isForeground() : null;
     const curFrame = has(current, "frame") ? quiet(() => current.frame()) : null;
     const curOccluded = has(current, "isOccluded") ? !!quiet(() => current.isOccluded()) : null;
-    const frameOk = !curFrame || (Math.round(curFrame[0]) === 0 && Math.round(curFrame[1]) === 0 &&
-                    Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH);
+    const frameOk = !curFrame || target.every((n, i) => Math.round(curFrame[i]) === n);
     if (curFg === !!value && frameOk && (!value || !curOccluded)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "frame",
           curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
-          "occluded", curOccluded, ") -> fg true frame 0,0," + sw + "," + sceneH);
+          "occluded", curOccluded, ") -> fg true frame " + target.join(","));
     const settings = current.mutableCopy();
     settings.setForeground_(!!value);
     if (value) {
       if (has(settings, "setOccluded:")) settings.setOccluded_(false);
       if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     }
-    if (has(settings, "setFrame:")) settings.setFrame_([0, 0, sw, sceneH]);
+    if (has(settings, "setFrame:")) settings.setFrame_(target);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
     finally { updatingSettings = false; }
@@ -235,7 +246,7 @@ function fitKeyboard(win) {
   const [sw, sh] = screenSize();
   let wf = quiet(() => win.frame());
   if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
-  const k = frame[2] / wf[2];
+  const k = keyboardGeometry().k;   // same scale as the hosted canvas (PullOver)
   const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
   const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
@@ -538,16 +549,18 @@ function layout() {
     ui.areaBottom.setFrame_([x + (w - aw) / 2, y + h - ah, aw, ah]);
   }
   if (hosted && hosted.view) {
-    const cw = w, ch = h, k = cw / sw, geo = keyboardGeometry();
+    const cw = w, ch = h, geo = keyboardGeometry(), k = geo.k;
     hosted.view.setTransform_([1, 0, 0, 1, 0, 0]);
-    hosted.view.setBounds_([0, 0, sw, geo.sceneH]);
-    // Scene frame is constant; only the shortfall shift (keyboardGeometry)
-    // moves the view, once per keyboard state change -- no flash.
-    if (geo.shift !== lastAvoid) { lastAvoid = geo.shift;
-      if (geo.keyH || geo.shift) log("FlankPane: keyboard avoid shift", geo.shift,
-          "keyH", Math.round(geo.keyH), "scale", geo.k.toFixed(3),
-          "sceneH", geo.sceneH, keyEstimated ? "(estimated height)" : ""); }
-    hosted.view.setCenter_([cw / 2, ch / 2 - geo.shift]);
+    hosted.view.setBounds_([0, 0, geo.canvasW, geo.canvasH]);
+    // Fixed canvas, shift 0: the app lifts only its input (keyboardGeometry).
+    if (geo.keyH !== lastAvoid) { lastAvoid = geo.keyH;
+      if (geo.keyH) log("FlankPane: keyboard avoid shift 0",
+          "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
+          "scale", geo.k.toFixed(3),
+          "canvas", geo.canvasW + "x" + geo.canvasH,
+          "scene frame", geo.sceneFrame.join(","),
+          keyEstimated ? "(estimated height)" : ""); }
+    hosted.view.setCenter_([cw / 2, ch / 2]);
     hosted.view.setTransform_([k, 0, 0, k, 0, 0]);   // uniform: scene frame matches ratio
   }
   raiseAreas();
@@ -869,12 +882,11 @@ function isHostedScene(self) {
 function interceptSettings(self, settings) {
   if (!hosted || minimizedBid || !frame || updatingSettings || !settings) return null;
   if (!isHostedScene(self)) return null;
-  const [sw] = screenSize(), sceneH = sceneTargetH();
+  const target = sceneTargetFrame();
   const curFg = has(settings, "isForeground") ? !!quiet(() => settings.isForeground()) : null;
   const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
   const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
-  const frameOk = curFrame && Math.round(curFrame[0]) === 0 && Math.round(curFrame[1]) === 0 &&
-                  Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH;
+  const frameOk = curFrame && target.every((n, i) => Math.round(curFrame[i]) === n);
   if (curFg === true && frameOk && !curOccluded) return null;   // already ours
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
@@ -882,13 +894,13 @@ function interceptSettings(self, settings) {
     if (has(copy, "setForeground:")) copy.setForeground_(true);
     if (has(copy, "setOccluded:")) copy.setOccluded_(false);
     if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
-    if (has(copy, "setFrame:")) copy.setFrame_([0, 0, sw, sceneH]);
+    if (has(copy, "setFrame:")) copy.setFrame_(target);
   });
   interceptCount++;
   if (interceptCount <= 5 || interceptCount % 50 === 0)
     log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
         "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
-        "-> fg true frame 0,0," + sw + "," + sceneH);
+        "-> fg true frame " + target.join(","));
   return copy;
 }
 hook("FBScene", "updateSettings:withTransitionContext:completion:",
@@ -953,10 +965,10 @@ function keyboardAt(source, up, rawFrame) {
     keyFrameH = keyH;   // estimate until a real frame lands
     keyEstimated = !real;
     keyTop = f ? f[1] : sh - keyFrameH;
-    reassert("keyboard-up", true);   // layout shifts by the shortfall only
+    reassert("keyboard-up", true);   // app lifts only its input; shift 0
   } else {
     keyFrameH = 0; keyEstimated = false; keyTop = null;
-    reassert("keyboard-down", true); // layout shifts back
+    reassert("keyboard-down", true); // input settles back; shift 0
     after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
   }
 }
