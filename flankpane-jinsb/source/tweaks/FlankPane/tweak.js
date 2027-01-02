@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.6";
+const VERSION = "1.4.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -585,7 +585,7 @@ function host(bid, scene) {
       Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32)));
   });
   ui.pane.addSubview_(view);
-  if (ui.launchCover && !quiet(() => ui.launchCover.isHidden()))
+  if (ui.launchCover && quiet(() => ui.launchCover.isHidden()) !== true)
     ui.pane.bringSubviewToFront_(ui.launchCover); // icon until first frame
   log("FlankPane: host step layout");
   lastLayoutSig = ""; layout(); raiseAreas();
@@ -610,7 +610,7 @@ function reveal(h, waited) {          // black until first frame; contentState 2
     after(0.03, () => reveal(h, waited + 0.03)); return;
   }
   h.view.call("setAlpha:", 1);
-  hideLaunchIcon();                    // first frame ready: icon cover off
+  hideLaunchIcon(true);                // first frame: native .18s cover fade
   log("FlankPane: launch icon hidden (first frame)", h.bid);
 }
 function unhost() {
@@ -658,8 +658,9 @@ function waitForScene(bid, id, attempt) {
 }
 
 // ---- motion (native visual params, PullOver-safe implementation) ----
-// Visuals are Perez's native FPAnimationPolicy: appearance .50s from
-// scale .85 / alpha .84 / offset -34; minimize .30s shrink + fade;
+// Visuals are Perez's native panel motion: launch/opening corner pop
+// .70s from scale .01 at the screen bottom-right (default AnimationStyle
+// 1); minimize .30s shrink + fade;
 // sidebar in .42s / out .32s, tucked +80. Implementation is layer-only
 // CABasicAnimation exactly as v0.7.9 (device-safe): presentation only,
 // never layout(), no CASpring/CAKeyframe (v0.8.0 rebooted), and no
@@ -689,16 +690,29 @@ function clearLayerAnims(view, keys) {
   keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
 }
 function animatePaneIn() {
+  // Native launch/opening motion, default AnimationStyle=1 (corner pop,
+  // FPPanelAnimationStyle.h + FPHost collapsedPanelTransform/beginPanelMotion):
+  // collapsed scale .01 with the pane centre at the screen bottom-right
+  // corner, opening .70s spring damping .60 velocity 1 easeOut, alpha 1
+  // throughout. The launch cover plays this opening once when it becomes
+  // visible (beginLaunchCoverOpeningIfVisible); mounting the real app does
+  // NOT replay it. Safe JS equivalent: layer-only CABasicAnimation scale +
+  // translation (spring approximated by easeOut; CASpringAnimation rebooted
+  // the phone in v0.8.0, never reintroduce it).
   if (!ui) return;
   paneClosing = false;
   clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
   ui.pane.setAlpha_(1);
   const token = ++paneAnimToken;
-  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.85, 1, 0.5);
-  layerAnim(ui.pane, "fp.appear.opacity", "opacity", 0.84, 1, 0.5);
-  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", -34, 0, 0.5);
-  after(0.55, () => { if (token === paneAnimToken && ui)
-    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.opacity", "fp.appear.ty"]); });
+  const [sw, sh] = screenSize();
+  const cx = frame ? frame[0] + frame[2] / 2 : sw / 2;
+  const cy = frame ? frame[1] + frame[3] / 2 : sh / 2;
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.01, 1, 0.7);
+  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", sw - cx, 0, 0.7);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", sh - cy, 0, 0.7);
+  log("FlankPane: launch opening corner pop .70s scale .01 from bottom-right");
+  after(0.75, () => { if (token === paneAnimToken && ui)
+    clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty"]); });
 }
 function animatePaneOut(done) {          // native minimize: shrink + fade, .30s
   if (!ui) { done(); return; }
@@ -754,13 +768,31 @@ function showLaunchIcon(bid) {
   const img = iconOf(bid);
   if (img) ui.launchIcon.setImage_(img);
   layoutLaunchCover();
+  launchCoverToken++;
+  clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
   ui.launchCover.setAlpha_(1);
   ui.launchCover.setHidden_(false);
   ui.pane.bringSubviewToFront_(ui.launchCover);
   log("FlankPane: launch icon shown for", bid, img ? "(62x62 centred)" : "(no icon image)");
 }
-function hideLaunchIcon() {
-  if (ui && ui.launchCover) ui.launchCover.setHidden_(true);
+let launchCoverToken = 0;
+function hideLaunchIcon(fade) {
+  if (!ui || !ui.launchCover) return;
+  const token = ++launchCoverToken;
+  if (!fade || quiet(() => ui.launchCover.isHidden()) === true) {
+    clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
+    ui.launchCover.setHidden_(true); ui.launchCover.setAlpha_(1); return;
+  }
+  // Native revealLaunchCover: cover alpha -> 0 over .18s
+  // (BeginFromCurrentState | AllowUserInteraction; 0 if Reduce Motion),
+  // then clearLaunchLoading removes it. Layer-only equivalent; the hosted
+  // app underneath is already alpha 1, so this is a pure crossfade.
+  layerAnim(ui.launchCover, "fp.launch.fade", "opacity", 1, 0, 0.18);
+  log("FlankPane: launch cover fade .18s (native reveal)");
+  after(0.2, () => { if (token === launchCoverToken && ui && ui.launchCover) {
+    clearLayerAnims(ui.launchCover, ["fp.launch.fade"]);
+    ui.launchCover.setHidden_(true); ui.launchCover.setAlpha_(1);
+  } });
 }
 function build() {
   if (ui) return true;
