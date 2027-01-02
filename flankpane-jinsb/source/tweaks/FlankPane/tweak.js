@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.26";
+const VERSION = "1.6.27";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -235,8 +235,66 @@ function frontmostOrientation() {
     : appDir ? "application.current" : "unknown.retainViewport";
   return { direction, reason, frontBid };
 }
+// Landscape geometry (native FPOrientationPolicy): logical interface
+// bounds swap (874x402) and each overlay view is quarter-turned on its
+// own -- NO root container (v1.6.19-22 root swallowed desktop touches).
+// Direction 3 quarterTurns=+1 (clockwise): logical right edge lands on
+// the portrait BOTTOM edge, logical top on portrait right. Direction 4
+// is the mirror. v1.6.25/26 had 3/4 swapped: Perez photo showed the
+// trigger on the landscape LEFT and the rail still portrait-right.
+function isLandscape() { return currentOrientation >= 3; }
+function logicalSize() {
+  const [sw, sh] = screenSize();
+  return isLandscape() ? [sh, sw] : [sw, sh];
+}
+function rotationTransform() {
+  return currentOrientation === 3 ? [0, 1, -1, 0, 0, 0]
+       : currentOrientation === 4 ? [0, -1, 1, 0, 0, 0]
+       : [1, 0, 0, 1, 0, 0];
+}
+function logicalToPortrait(pt) {
+  const [sw, sh] = screenSize();
+  if (!isLandscape()) return pt.slice();
+  const dx = pt[0] - sh / 2, dy = pt[1] - sw / 2;
+  return currentOrientation === 3 ? [sw / 2 - dy, sh / 2 + dx]
+                                  : [sw / 2 + dy, sh / 2 - dx];
+}
+function portraitToLogical(pt) {
+  const [sw, sh] = screenSize();
+  if (!isLandscape()) return pt.slice();
+  const dx = pt[0] - sw / 2, dy = pt[1] - sh / 2;
+  return currentOrientation === 3 ? [sh / 2 + dy, sw / 2 - dx]
+                                  : [sh / 2 - dy, sw / 2 + dx];
+}
+function logicalDelta(d) {   // portrait translation -> logical translation
+  if (!isLandscape()) return d.slice();
+  return currentOrientation === 3 ? [d[1], -d[0]] : [-d[1], d[0]];
+}
+function logicalRectBBox(f) {  // portrait bbox of a logical rect (rows/origin)
+  if (!isLandscape()) return f.slice();
+  const a = logicalToPortrait([f[0], f[1]]);
+  const b = logicalToPortrait([f[0] + f[2], f[1] + f[3]]);
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]),
+          Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])];
+}
+// Place a view by its LOGICAL frame: portrait is a plain frame; landscape
+// sets bounds+centre+quarter-turn on the view itself (frame is undefined
+// under a transform). Sidebar, pane group and panels all go through here.
+function placeLogical(view, f) {
+  if (!view) return;
+  if (!isLandscape()) {
+    view.setTransform_([1, 0, 0, 1, 0, 0]);
+    view.setFrame_(f);
+    return;
+  }
+  view.setTransform_([1, 0, 0, 1, 0, 0]);
+  view.setBounds_([0, 0, f[2], f[3]]);
+  view.setCenter_(logicalToPortrait([f[0] + f[2] / 2, f[1] + f[3] / 2]));
+  view.setTransform_(rotationTransform());
+}
 function logOrientation(source) {
   const r = frontmostOrientation();
+  const prevOrientation = currentOrientation;
   if (r.direction) currentOrientation = r.direction;
   const sig = currentOrientation + "|" + r.reason + "|" + r.frontBid +
               "|" + orientationNotification;
@@ -245,9 +303,19 @@ function logOrientation(source) {
     log("FlankPane: orientation detect direction", currentOrientation,
         "reason", r.reason, "front", r.frontBid || "-",
         "notification", orientationNotification, "source", source,
-        "(trigger-only landscape, no root container)");
+        "(sidebar+pane rotate per-view, no root container)");
   }
   if (ui && ui.trigger) layoutTrigger();
+  if (currentOrientation !== prevOrientation && ui) {
+    // Direction flipped under a live pane/rail: re-clamp the logical
+    // frame into the new interface bounds and re-place everything
+    // rotated (Perez: pane opened portrait in a landscape game).
+    if (frame) { frame = frameForWidth(frame[0], frame[1], frame[2]);
+                 lastLayoutSig = ""; layout(); }
+    if (sidebarShown) showSidebar(true);
+    if (appPanelShown) showAppPanel(appSearchText, true);
+    if (settingsShown) showSettingsPanel();
+  }
 }
 function scheduleOrientation(source) {
   // Native FPSceneOrientationDidUpdate: pending-debounced, read committed
@@ -288,7 +356,7 @@ function frame9FromTyping(f) {        // saved 9:16 frame wins; else derive
 // Width is authoritative: height is always w * ratio, never truncated, so the
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
 function frameForWidth(x, y, w) {
-  const [sw, sh] = screenSize(), ratio = paneRatio();
+  const [sw, sh] = logicalSize(), ratio = paneRatio();
   w = Math.min(Math.max(Math.round(w), 160), sw, Math.round(sh / ratio));
   const h = Math.round(w * ratio);
   return [Math.round(Math.min(Math.max(x, 0), sw - w)),
@@ -297,7 +365,7 @@ function frameForWidth(x, y, w) {
 function storedFrame(bid) {
   if (readPref("remember") === false) return null;
   const all = safe("geometry read", () => JSON.parse(String(readPref("geometry") || "{}")));
-  const f = all && all[bid];
+  const f = all && all[isLandscape() ? bid + "@L" : bid];
   if (!Array.isArray(f) || f.length !== 4 || f.some(n => !isFinite(n))) return null;
   return frameForWidth(f[0], f[1], f[2]);   // old free-resized frames get re-ratioed
 }
@@ -306,16 +374,22 @@ function saveFrame() {
   safe("geometry save", () => {
     const all = JSON.parse(String(readPref("geometry") || "{}")) || {};
     // Geometry memory is the normal 9:16 frame, never the typing shape.
-    all[openBid] = frame
+    all[isLandscape() ? openBid + "@L" : openBid] = frame
       .map(n => Math.round(n));
     storePref("geometry", JSON.stringify(all));
   });
 }
 function defaultFrame() {
-  const [sw, sh] = screenSize(), ratio = aspectRatio();
+  const [sw, sh] = logicalSize(), ratio = aspectRatio();
   const pct = Math.min(98, Math.max(40, Number(readPref("width")) || 92)) / 100;
   // Width setting is a cap: the height budget caps it too, ratio stays exact.
-  const w = Math.min(sw * pct, sh * 0.86 / ratio);
+  // Landscape: height is the short side, so the pane nearly fills it and
+  // sits at the logical right like Perez's game photo (QQ pane right).
+  const w = Math.min(sw * pct, sh * (isLandscape() ? 0.94 : 0.86) / ratio);
+  if (isLandscape()) {
+    const f = frameForWidth(sw - w - 16, (sh - w * ratio) / 2, w);
+    return f;
+  }
   const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
   f[1] = Math.round(Math.min(sh * 0.16, sh - f[3]));
   return f;
@@ -916,11 +990,16 @@ function paneOriginGeometry() {
   // back to it. Only presentation geometry is derived here; model frame,
   // layout and hosting are untouched. No icon rect (settings/notification
   // open) keeps the proven v1.5.1 bottom-right corner pop exactly.
-  const [sw, sh] = screenSize();
-  const cx = frame ? frame[0] + frame[2] / 2 : sw / 2;
-  const cy = frame ? frame[1] + frame[3] / 2 : sh / 2;
+  // Portrait coords throughout: layer translation is parent-space, and
+  // in landscape the logical bottom-right maps through logicalToPortrait.
+  const [sw, sh] = screenSize(), [lw, lh] = logicalSize();
+  const centre = frame ? logicalToPortrait([frame[0] + frame[2] / 2,
+                                            frame[1] + frame[3] / 2])
+                       : [sw / 2, sh / 2];
+  const cx = centre[0], cy = centre[1];
   const r = paneOrigin && paneOrigin.bid === openBid ? paneOrigin.rect : null;
-  if (!r || !frame) return { scale: 0.01, tx: sw - cx, ty: sh - cy, icon: false };
+  if (!r || !frame) { const corner = logicalToPortrait([lw, lh]);
+    return { scale: 0.01, tx: corner[0] - cx, ty: corner[1] - cy, icon: false }; }
   const scale = Math.min(0.35, Math.max(0.08, r[2] / frame[2]));
   return { scale, tx: r[0] + r[2] / 2 - cx, ty: r[1] + r[3] / 2 - cy, icon: true };
 }
@@ -1230,19 +1309,17 @@ function layoutTrigger() {
   const thick = Math.min(24, Math.max(6, Number(readPref("triggerThickness")) || 12));
   const len = Math.min(160, Math.max(40, Number(readPref("triggerLength")) || 76));
   const middle = String(readPref("triggerPosition") || "右下角") === "右侧中部";
-  // Landscape step 2: ONLY the strip moves, straight on the pass-through
-  // window (no root container -- that swallowed desktop touches). The
-  // window stays in portrait coordinates; the landscape interface's
-  // right edge is the portrait top edge (direction 3, LandscapeRight)
-  // or bottom edge (direction 4, LandscapeLeft). Interface height is
-  // the portrait short side, so the along-edge offset uses sw.
-  if (currentOrientation === 3 || currentOrientation === 4) {
+  // Landscape: strip on the logical right edge, straight on the
+  // pass-through window (no root container). Native quarter-turns:
+  // direction 3 (+1) logical right = portrait BOTTOM edge; direction 4
+  // (-1) logical right = portrait TOP edge. v1.6.25/26 had this swapped
+  // (Perez: trigger went to the landscape left). Along-edge offset uses
+  // the interface height = portrait short side.
+  if (isLandscape()) {
     const along = middle ? Math.round(sw * 0.5 - len / 2) : sw - len - 110;
-    // Direction 3 maps interface (x,y) -> portrait (sw-y, sh-x): the
-    // strip lands on the top edge, x mirrored. Direction 4 maps
-    // (x,y) -> (y, x): bottom edge, x as-is.
     const x = currentOrientation === 3 ? sw - along - len : along;
-    const y = currentOrientation === 3 ? 0 : sh - thick - 14;
+    const y = currentOrientation === 3 ? sh - thick - 14 : 0;
+    ui.trigger.setTransform_([1, 0, 0, 1, 0, 0]);
     ui.trigger.setFrame_([x, y, len, thick + 14]);
   } else {
     const y = middle ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
@@ -1252,11 +1329,11 @@ function layoutTrigger() {
   paintTrigger(); paintAreas();
 }
 // Inward swipe in interface coordinates, from portrait translation:
-// portrait right edge inward is -x; direction 3 (strip on top edge)
-// inward is +y; direction 4 (bottom edge) inward is -y.
+// portrait right edge inward is -x; direction 3 (strip on portrait
+// bottom edge) inward is -y; direction 4 (top edge) inward is +y.
 function triggerInward(t) {
-  return currentOrientation === 3 ? t[1]
-    : currentOrientation === 4 ? -t[1] : -t[0];
+  return currentOrientation === 3 ? -t[1]
+    : currentOrientation === 4 ? t[1] : -t[0];
 }
 function layout() {
   if (!ui || !frame) return;
@@ -1267,7 +1344,7 @@ function layout() {
   // Native never relayouts an unchanged viewport. Geometry, canvas,
   // applied keyboard shift or hosted app changing still lays out.
   const geo0 = keyboardGeometry();
-  const sig = frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
+  const sig = currentOrientation + "|" + frame.join(",") + "|" + geo0.canvasW + "x" + geo0.canvasH +
               "|shift" + Math.round(geo0.shift) + "|lift" + Math.round(geo0.lift) + "|" +
               (hosted ? hosted.bid : "");
   if (sig === lastLayoutSig) {
@@ -1293,11 +1370,11 @@ function layout() {
   lastLayoutSig = sig;
   const [x, frameY, w, h] = frame, [sw] = screenSize();
   const y = frameY - geo0.lift;  // pane lifts so chat box flush kbTop; frame stays saved
-  ui.pane.setFrame_([x, y, w, h]);
+  placeLogical(ui.pane, [x, y, w, h]);   // pane group quarter-turns in landscape
   if (ui.areaTop) {                    // native 80x18, centred top/bottom
     const aw = Math.min(80, w), ah = Math.min(18, h / 2);
-    ui.areaTop.setFrame_([x + (w - aw) / 2, y, aw, ah]);
-    ui.areaBottom.setFrame_([x + (w - aw) / 2, y + h - ah, aw, ah]);
+    placeLogical(ui.areaTop, [x + (w - aw) / 2, y, aw, ah]);
+    placeLogical(ui.areaBottom, [x + (w - aw) / 2, y + h - ah, aw, ah]);
   }
   if (ui.corners) {                    // native 36pt arc handles
     const radius = Math.min(60, Math.max(0, Number(readPref("cornerRadius")) || 32));
@@ -1305,7 +1382,7 @@ function layout() {
     ui.corners.forEach((c, i) => {
       const cx = (i % 2) ? x + w - inset : x + inset;
       const cy = i >= 2 ? y + h - inset : y + inset;
-      c.setFrame_([cx - 18, cy - 18, 36, 36]);
+      placeLogical(c, [cx - 18, cy - 18, 36, 36]);
     });
   }
   if (hosted && hosted.view) {
@@ -1485,7 +1562,7 @@ function adjustSetting(i, action) {
 function showSettingsPanel() {
   if (!build()) return;
   const wasShown = settingsShown;
-  const [sw, sh] = screenSize(), w = 280, rowH = 44;
+  const [sw, sh] = logicalSize(), w = 280, rowH = isLandscape() ? 36 : 44;
   const h = 52 + SETTING_ROWS.length * rowH + 12;
   each(ui.settingsPanel.subviews(), sub => sub.removeFromSuperview());
   ui.settingsPanel.addSubview_(settingLabel("FlankPane 设置", [16, 12, 180, 28], 18, 0));
@@ -1503,8 +1580,8 @@ function showSettingsPanel() {
       ui.settingsPanel.addSubview_(settingButton("清空", [192, y + 6, 78, 32], "fp-set-" + i + "-clear"));
     }
   });
-  ui.settingsPanel.setTransform_([1, 0, 0, 1, 0, 0]);
-  ui.settingsPanel.setFrame_([Math.max(8, sw - 64 - 8 - w - 12), Math.round((sh - h) / 2), w, h]);
+  placeLogical(ui.settingsPanel,
+    [Math.max(8, sw - 64 - 8 - w - 12), Math.round((sh - h) / 2), w, h]);
   ui.window.bringSubviewToFront_(ui.settingsPanel);
   ui.settingsPanel.setHidden_(false);
   ui.window.setHidden_(false);
@@ -1779,8 +1856,8 @@ function showAppPanel(query, inPlace) {
   if (!build()) return;
   const wasShown = appPanelShown;
   appSearchText = String(query || "");
-  const [sw, sh] = screenSize();
-  const w = Math.min(320, sw - 96), h = Math.round(sh * 0.74);
+  const [sw, sh] = logicalSize();
+  const w = Math.min(320, sw - 96), h = Math.min(Math.round(sh * 0.74), sh - 16);
   const px = Math.max(8, sw - 64 - 8 - w - 12), py = Math.round((sh - h) / 2);
   if (inPlace && appPanelScroll)
     appPanelScrollY = Number((quiet(() => appPanelScroll.contentOffset()) || [0,0])[1]) || 0;
@@ -1842,8 +1919,7 @@ function showAppPanel(query, inPlace) {
   quiet(() => scroll.setContentSize_([w, y + 16]));
   if (inPlace) quiet(() => scroll.setContentOffset_([0, Math.max(0,
     Math.min(appPanelScrollY, Math.max(0, y + 16 - (h - 92))))]));
-  ui.appPanel.setTransform_([1, 0, 0, 1, 0, 0]);
-  ui.appPanel.setFrame_([px, py, w, h]);
+  placeLogical(ui.appPanel, [px, py, w, h]);
   ui.window.bringSubviewToFront_(ui.appPanel);
   ui.appPanel.setHidden_(false);
   ui.window.setHidden_(false);
@@ -1878,6 +1954,14 @@ function hideAppPanel() {
   animatePanelOut(ui.appPanel, "fp.apppanel", 0.26,
                   () => token === appPanelAnimToken && !appPanelShown, () => {});
 }
+// Rail slide: tucked is logical +80 x (off the right edge). Layer
+// translation is parent-space, so landscape slides along portrait y:
+// direction 3 tucked = +80y (toward portrait bottom), 4 = -80y.
+function railSlide() {
+  return currentOrientation === 3 ? { path: "transform.translation.y", tucked: 80 }
+       : currentOrientation === 4 ? { path: "transform.translation.y", tucked: -80 }
+       : { path: "transform.translation.x", tucked: 80 };
+}
 function hideSidebar() {
   hideSettingsPanel();
   hideAppPanel();
@@ -1887,15 +1971,16 @@ function hideSidebar() {
   if (!quiet(() => ui.sidebar.isHidden())) {
     // .36s spring-anticipation out to tucked (+80), backdrop fades, then hide;
     // layer-only like v0.7.9, model geometry stays at the final frame
+    const slide = railSlide();
     const txFrom = animCurrent(railTxTrack, 0);
     const opFrom = animCurrent(railOpTrack, 1);
     const bdFrom = animCurrent(backdropOpTrack, 1);
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", txFrom, 80, 0.36, 9);
+    layerAnim(ui.sidebar, "fp.rail.tx", slide.path, txFrom, slide.tucked, 0.36, 9);
     // Dim and rail fade finish ahead of the slide: depth first, then
     // the capsule leaves (v1.6.14; same curves, split durations only).
     layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 0, 0.28, 9);
     layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 0, 0.28, 9);
-    railTxTrack = { from: txFrom, to: 80, at: Date.now(), dur: 0.36, curve: 9 };
+    railTxTrack = { from: txFrom, to: slide.tucked, at: Date.now(), dur: 0.36, curve: 9 };
     railOpTrack = { from: opFrom, to: 0, at: Date.now(), dur: 0.28, curve: 9 };
     backdropOpTrack = { from: bdFrom, to: 0, at: Date.now(), dur: 0.28, curve: 9 };
     const token = sidebarToken;
@@ -1917,9 +2002,11 @@ function showSidebar(inPlace) {
   const sections = sidebarSections(), bids = sections.bids;
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
   const sepExtra = (sections.recent.length && sections.fixed.length) ? 17 : 0;
-  const [sw, sh] = screenSize(), w = 64;
+  const [sw, sh] = logicalSize(), w = 64;
   const visible = Math.min(bids.length, sections.visible || 8);
-  const h = visible * 60 + 64 + sepExtra;   // icon area scrolls vertically above fixed four-grid row
+  // Landscape interface height is the short side: cap the rail, the
+  // icon area scrolls (Perez: sidebar must come out on the right).
+  const h = Math.min(visible * 60 + 64 + sepExtra, sh - 16);
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
   const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
@@ -1929,7 +2016,7 @@ function showSidebar(inPlace) {
   // through the bridge) on every show hitched the first slide frames.
   // Content unchanged -> reuse the built rail and only animate.
   const railSig = [bids.join(","), sidebarDisabled.join(""), visible,
-                   opacity, sw, sh, sepExtra].join("|");
+                   opacity, sw, sh, sepExtra, currentOrientation, h].join("|");
   const reuseRail = ui.sidebarSig === railSig && sidebarRows.length === bids.length &&
                     !!ui.sidebarScroll;
   if (reuseRail) {
@@ -2040,18 +2127,18 @@ function showSidebar(inPlace) {
   ui.sidebar.addSubview_(grid);
   gesture("UITapGestureRecognizer", "fp-apps", grid);
   }   // end rail rebuild (skipped when reusing)
-  // Frame is only well-defined with an identity transform (UIKit docs);
-  // reset any tucked tx left by a previous hide before positioning, so
-  // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
-  ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
-  ui.sidebar.setFrame_([railX, railY, w, h]);
+  // Logical frame: rail x is exactly logicalW - 64 - 8 (native 8pt from
+  // the right edge); landscape quarter-turns the rail view itself onto
+  // that edge (bounds+centre+rotation, no root container).
+  placeLogical(ui.sidebar, [railX, railY, w, h]);
   ui.sidebar.setUserInteractionEnabled_(true);
   // Backdrop must cover the whole screen and sit above pane/areas/trigger
   // (only the rail above it), or tap-outside falls through to the pane /
   // trigger strip and the rail never auto-collapses. Reset its frame and
   // transform every show -- it was built once at the first screen size.
+  const [pw, ph] = screenSize();   // backdrop: portrait full screen always
   ui.backdrop.setTransform_([1, 0, 0, 1, 0, 0]);
-  ui.backdrop.setFrame_([0, 0, sw, sh]);
+  ui.backdrop.setFrame_([0, 0, pw, ph]);
   ui.backdrop.setUserInteractionEnabled_(true);
   ui.window.bringSubviewToFront_(ui.backdrop);
   ui.window.bringSubviewToFront_(ui.sidebar);
@@ -2065,10 +2152,11 @@ function showSidebar(inPlace) {
   clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
   clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
   if (!inPlace) {   // in-place refresh: no slide-in replay (Perez)
-    const txFrom = animCurrent(railTxTrack, 80);
+    const slide = railSlide();
+    const txFrom = animCurrent(railTxTrack, slide.tucked);
     const opFrom = animCurrent(railOpTrack, 0);
     const bdFrom = animCurrent(backdropOpTrack, 0);
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", txFrom, 0, 0.42, 10);
+    layerAnim(ui.sidebar, "fp.rail.tx", slide.path, txFrom, 0, 0.42, 10);
     layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 1, 0.30, 10);
     layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 1, 0.32, 10);
     railTxTrack = { from: txFrom, to: 0, at: Date.now(), dur: 0.42, curve: 10 };
@@ -2084,15 +2172,15 @@ function showSidebar(inPlace) {
   after(0.44, () => { if (token === sidebarToken && ui && sidebarShown) {
     clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
     clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
-    ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
-    ui.sidebar.setFrame_([railX, railY, w, h]);
+    placeLogical(ui.sidebar, [railX, railY, w, h]);
     ui.sidebar.setAlpha_(1);
-    ui.backdrop.setFrame_([0, 0, sw, sh]);
+    ui.backdrop.setFrame_([0, 0, pw, ph]);
     ui.backdrop.setAlpha_(1);
     ui.window.bringSubviewToFront_(ui.backdrop);
     ui.window.bringSubviewToFront_(ui.sidebar);
     if (appPanelShown) ui.window.bringSubviewToFront_(ui.appPanel);
-    log("FlankPane: sidebar settled x", railX, "right margin 8");
+    log("FlankPane: sidebar settled x", railX, "right margin 8",
+        "direction", currentOrientation);
   } });
   log("FlankPane: sidebar shown recent", sections.recent.join(",") || "-",
       "fixed", sections.fixed.join(",") || "-",
@@ -2103,7 +2191,8 @@ function showSidebar(inPlace) {
 function sidebarRowFrame(i) {
   const f = sidebarRowFrames[i]; if (!f) return null;
   const off = ui && ui.sidebarScroll ? Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0 : 0;
-  return [f[0], f[1] - off, f[2], f[3]];
+  // Stored logical; highlight/origin work in portrait window coords.
+  return logicalRectBBox([f[0], f[1] - off, f[2], f[3]]);
 }
 let lastRailHighlight = -2, railHighlightTracks = []; // no haptic (Perez)
 function highlightSidebarAt(point) {
@@ -2265,7 +2354,8 @@ function onPan(g, kind) {
   const isCorner = kind.indexOf("fp-corner-") === 0;
   const isHold = kind.indexOf("-hold") > 0 || isCorner;
   if (state === 1) {
-    const start = quiet(() => g.locationInView_(ui.window)) || null;
+    const startRaw = quiet(() => g.locationInView_(ui.window)) || null;
+    const start = startRaw ? portraitToLogical(startRaw) : null;
     drag = { kind, f: frame.slice(), start };
     if (isCorner) {                    // native resizeCenter/startDistance
       const lift = keyboardGeometry().lift;
@@ -2280,10 +2370,12 @@ function onPan(g, kind) {
     return;
   }
   if (!drag || drag.kind !== kind) return;
-  const [sw, sh] = screenSize(), f = drag.f;
-  let t = quiet(() => g.translationInView_(ui.window));
+  const [sw, sh] = logicalSize(), f = drag.f;
+  let tRaw = quiet(() => g.translationInView_(ui.window));
+  let t = tRaw ? logicalDelta(tRaw) : null;
   if (isHold) {                        // long-press: derive delta from location
-    const loc = quiet(() => g.locationInView_(ui.window));
+    const locRaw = quiet(() => g.locationInView_(ui.window));
+    const loc = locRaw ? portraitToLogical(locRaw) : null;
     t = (loc && drag.start) ? [loc[0] - drag.start[0], loc[1] - drag.start[1]] : [0, 0];
   }
   if (!t) t = [0, 0];
@@ -2299,7 +2391,8 @@ function onPan(g, kind) {
   } else if (isCorner) {
     // Native moveWindow: resizing: factor = distance/startDistance,
     // scale clamped .35..viewport limit, centre anchored, 9:16 kept.
-    const ratio = paneRatio(), loc = quiet(() => g.locationInView_(ui.window));
+    const ratio = paneRatio(), locRaw = quiet(() => g.locationInView_(ui.window));
+    const loc = locRaw ? portraitToLogical(locRaw) : null;
     const distance = loc ? Math.hypot(loc[0] - drag.center[0], loc[1] - drag.center[1]) : drag.startDistance;
     const maxW = Math.min(sw, Math.round(sh / ratio));
     const w = Math.round(Math.min(Math.max(f[2] * distance / drag.startDistance, 160), maxW));
