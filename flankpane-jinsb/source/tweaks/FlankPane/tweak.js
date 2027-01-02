@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.7) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.8) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.7";
+const VERSION = "0.7.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -925,7 +925,11 @@ function gestured(name, g) {
   else if (name === "fp-notif-tap") onNotifTap();
   else if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
-  else if (name === "fp-area-top" || name === "fp-area-bottom") minimizePane();
+  else if (name === "fp-area-top" || name === "fp-area-bottom") {
+    if (Date.now() < notifSuppressAreaUntil)
+      log("FlankPane: area tap suppressed after notification pull");
+    else minimizePane();
+  }
   else if (name.indexOf("fp-pick-") === 0) {
     const bid = sidebarBids[Number(name.slice(8))];
     hideSidebar();
@@ -1141,7 +1145,7 @@ function showNotifCapture(view, reassert) {
   if (!ui || !ui.notifCapture) return false;
   const [sw] = screenSize();
   const bf = bannerFrameInWindow(view);
-  // Whole banner enlarged (v0.7.7): first pull missed -- at appear the
+  // Whole banner enlarged (v0.7.8): first pull missed -- at appear the
   // banner is still animating in, so geometry/level may not be settled
   // when the finger lands. Pad the strip vertically and re-assert it
   // shortly after appear. Fallback rect if geometry unreadable.
@@ -1178,7 +1182,7 @@ function onBannerAppear(destination, presentable) {
                    " via " + found.via + ")"
                  : "(no banner view; " + found.via + "; capture fallback)");
   showNotifCapture(found.view);
-  // v0.7.7: first pull missed on device -- re-assert strip geometry and
+  // v0.7.8: first pull missed on device -- re-assert strip geometry and
   // window level at 0.1s/0.3s once the banner-in animation settles,
   // whether or not the view was found at appear.
   [0.1, 0.3].forEach(delay => after(delay, () => {
@@ -1349,6 +1353,7 @@ function dismissBanner(destination, presentable) {
   return done;
 }
 let notifPullLoggedDy = -999;
+let notifSuppressAreaUntil = 0; // v0.7.8: finger still down at commit
 function onNotifPull(g) {
   const state = Number(quiet(() => g.state()));   // 1 began 2 changed 3 ended 4 cancelled 5 failed
   if (pref("notificationPull") === false || !notifBanner) return;
@@ -1385,6 +1390,11 @@ function commitNotifPull(x, y) {
   const bid = notifBanner.bid, destination = notifBanner.destination,
         presentable = notifBanner.presentable, payload = notifBanner.payload;
   notifBanner = null;
+  // v0.7.8 (device log 0.7.7): commit fires during changed, finger still
+  // down; pane opens under the finger and the release lands on the top
+  // area tap -> minimized instantly, so the first pull looks like it
+  // failed. Suppress area gestures briefly after a notification commit.
+  notifSuppressAreaUntil = Date.now() + 1200;
   hideNotifCapture("pull-down commit");
   log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
   // Build the response context BEFORE dismissing (native order), deliver
