@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.15";
+const VERSION = "1.6.16";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -767,6 +767,20 @@ function layerAnim(view, key, path, from, to, dur, curve) {
     view.layer().call("addAnimation:forKey:", a, key);
   });
 }
+// Presentation value of an in-flight layer animation, estimated from
+// its start time (easeOut approx of curves 9/10). Interrupting a slide
+// or a highlight zoom then continues from where it visibly is instead
+// of snapping back to the model value -- the main perceived stutter in
+// rapid select/slide reversals. No presentationLayer/KVC probing.
+function animCurrent(track, fallback) {
+  if (!track) return fallback;
+  const p = (Date.now() - track.at) / (track.dur * 1000);
+  if (p >= 1) return track.to;
+  if (p <= 0) return track.from;
+  const e = 1 - Math.pow(1 - p, 3);
+  return track.from + (track.to - track.from) * e;
+}
+let railTxTrack = null, railOpTrack = null, backdropOpTrack = null;
 function clearLayerAnims(view, keys) {
   keys.forEach(k => safe("clear anim", () => view.layer().call("removeAnimationForKey:", k)));
 }
@@ -1713,11 +1727,17 @@ function hideSidebar() {
   if (!quiet(() => ui.sidebar.isHidden())) {
     // .36s spring-anticipation out to tucked (+80), backdrop fades, then hide;
     // layer-only like v0.7.9, model geometry stays at the final frame
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 0, 80, 0.36, 9);
+    const txFrom = animCurrent(railTxTrack, 0);
+    const opFrom = animCurrent(railOpTrack, 1);
+    const bdFrom = animCurrent(backdropOpTrack, 1);
+    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", txFrom, 80, 0.36, 9);
     // Dim and rail fade finish ahead of the slide: depth first, then
     // the capsule leaves (v1.6.14; same curves, split durations only).
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 1, 0, 0.28, 9);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 1, 0, 0.28, 9);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 0, 0.28, 9);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 0, 0.28, 9);
+    railTxTrack = { from: txFrom, to: 80, at: Date.now(), dur: 0.36 };
+    railOpTrack = { from: opFrom, to: 0, at: Date.now(), dur: 0.28 };
+    backdropOpTrack = { from: bdFrom, to: 0, at: Date.now(), dur: 0.28 };
     const token = sidebarToken;
     after(0.38, () => { if (token === sidebarToken && ui && !sidebarShown) {
       ui.sidebar.setHidden_(true); ui.backdrop.setHidden_(true);
@@ -1743,11 +1763,28 @@ function showSidebar(inPlace) {
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
   const opacity = Math.min(1, Math.max(0.2, Number(readPref("sidebarOpacity")) || 0.4));
-  each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
-  sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
-  lastRailHighlight = -2;
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
+  // Rebuilding the whole rail (glass, scroll, every row/icon/gesture
+  // through the bridge) on every show hitched the first slide frames.
+  // Content unchanged -> reuse the built rail and only animate.
+  const railSig = [bids.join(","), sidebarDisabled.join(""), visible,
+                   opacity, sw, sh, sepExtra].join("|");
+  const reuseRail = ui.sidebarSig === railSig && sidebarRows.length === bids.length &&
+                    !!ui.sidebarScroll;
+  if (reuseRail) {
+    sidebarBids = bids; lastRailHighlight = -2;
+    sidebarRows.forEach((row, i) => safe("rail reset", () => {
+      row.setTransform_([1, 0, 0, 1, 0, 0]);
+      row.setAlpha_(sidebarDisabled[i] ? 0.45 : 1);
+      clearLayerAnims(row, ["fp.rail.highlight.scale", "fp.rail.highlight.opacity"]);
+    }));
+    railHighlightTracks = [];
+  } else {
+  ui.sidebarSig = railSig;
+  each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
+  sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
+  lastRailHighlight = -2; railHighlightTracks = [];
   // System Liquid Glass like App Library (UIGlassEffect clear style 1,
   // interactive, capsule radius 32 = rail width/2): guarded probe, any
   // failure falls back to systemMaterial blur. Alpha stays 1 (alpha < 1
@@ -1842,6 +1879,7 @@ function showSidebar(inPlace) {
   }
   ui.sidebar.addSubview_(grid);
   gesture("UITapGestureRecognizer", "fp-apps", grid);
+  }   // end rail rebuild (skipped when reusing)
   // Frame is only well-defined with an identity transform (UIKit docs);
   // reset any tucked tx left by a previous hide before positioning, so
   // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
@@ -1867,9 +1905,15 @@ function showSidebar(inPlace) {
   clearLayerAnims(ui.sidebar, ["fp.rail.tx", "fp.rail.opacity"]);
   clearLayerAnims(ui.backdrop, ["fp.backdrop.opacity"]);
   if (!inPlace) {   // in-place refresh: no slide-in replay (Perez)
-    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", 80, 0, 0.42, 10);
-    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", 0, 1, 0.30, 10);
-    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", 0, 1, 0.32, 10);
+    const txFrom = animCurrent(railTxTrack, 80);
+    const opFrom = animCurrent(railOpTrack, 0);
+    const bdFrom = animCurrent(backdropOpTrack, 0);
+    layerAnim(ui.sidebar, "fp.rail.tx", "transform.translation.x", txFrom, 0, 0.42, 10);
+    layerAnim(ui.sidebar, "fp.rail.opacity", "opacity", opFrom, 1, 0.30, 10);
+    layerAnim(ui.backdrop, "fp.backdrop.opacity", "opacity", bdFrom, 1, 0.32, 10);
+    railTxTrack = { from: txFrom, to: 0, at: Date.now(), dur: 0.42 };
+    railOpTrack = { from: opFrom, to: 1, at: Date.now(), dur: 0.30 };
+    backdropOpTrack = { from: bdFrom, to: 1, at: Date.now(), dur: 0.32 };
   }
   sidebarShown = true;
   const token = sidebarToken;
@@ -1901,7 +1945,7 @@ function sidebarRowFrame(i) {
   const off = ui && ui.sidebarScroll ? Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0 : 0;
   return [f[0], f[1] - off, f[2], f[3]];
 }
-let lastRailHighlight = -2, railHaptic = null;
+let lastRailHighlight = -2, railHaptic = null, railHighlightTracks = [];
 function highlightSidebarAt(point, yOnly) {
   let hit = -1;
   if (point) sidebarRowFrames.forEach((base, i) => { const f = sidebarRowFrame(i);
@@ -1934,10 +1978,21 @@ function highlightSidebarAt(point, yOnly) {
     row.setTransform_([sc, 0, 0, sc, 0, 0]);
     row.setAlpha_(alpha);
     if (changed && (sc !== prevSc || alpha !== prevAlpha)) {
-      if (sc !== prevSc)
-        layerAnim(row, "fp.rail.highlight.scale", "transform.scale", prevSc, sc, 0.20, 10);
-      if (alpha !== prevAlpha)
-        layerAnim(row, "fp.rail.highlight.opacity", "opacity", prevAlpha, alpha, 0.20, 10);
+      // Continue from the visible mid-zoom value, not the model value:
+      // sliding quickly across rows otherwise snaps each icon back
+      // before zooming again (PullOver beginsFromCurrentState).
+      const tr = railHighlightTracks[i] || {};
+      const scFrom = animCurrent(tr.scale, prevSc);
+      const opFrom = animCurrent(tr.opacity, prevAlpha);
+      if (sc !== prevSc) {
+        layerAnim(row, "fp.rail.highlight.scale", "transform.scale", scFrom, sc, 0.20, 10);
+        tr.scale = { from: scFrom, to: sc, at: Date.now(), dur: 0.20 };
+      }
+      if (alpha !== prevAlpha) {
+        layerAnim(row, "fp.rail.highlight.opacity", "opacity", opFrom, alpha, 0.20, 10);
+        tr.opacity = { from: opFrom, to: alpha, at: Date.now(), dur: 0.20 };
+      }
+      railHighlightTracks[i] = tr;
     }
   }));
   lastRailHighlight = hit;
