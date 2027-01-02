@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.24";
+const VERSION = "1.6.25";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -138,6 +138,9 @@ let notifBanner = null;               // { bid, destination, presentable, payloa
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
 let lastLayoutSig = "";               // skip no-op layout: identity-reset sequence flashes in pump
+let currentOrientation = 1;           // native FPFrontmostOrientation result (1..4)
+let orientationNotification = 0;      // last SBMainWorkspace notification direction
+let orientationPending = false, lastOrientationSig = "";
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -158,6 +161,84 @@ function screenSize() {
   const b = s ? safe("screen bounds", () => s.screen().bounds()) : null;
   if (b && b[2] > 0) return [Math.min(b[2], b[3]), Math.max(b[2], b[3])];
   return [Number(device.width) || 390, Number(device.height) || 844];
+}
+// ---- orientation: native FPFrontmostOrientation + FPOrientationResolve ----
+// Step 1+2 of the landscape redo (Perez: direction OK, sidebar swipes out,
+// desktop taps must pass through): detect direction the native way and
+// relocate ONLY the trigger strip to the landscape interface's right
+// edge. No root container (v1.6.19-1.6.22 root swallowed desktop touches),
+// sidebar/pane geometry untouched this step. Authority order is native:
+// foreground app scene settings.interfaceOrientation > windowScene >
+// statusBarOrientation; a cached workspace notification never decides
+// (desktop after a landscape game must read the live scene).
+function validOrientation(v) { v = Number(v); return v >= 1 && v <= 4 ? v : 0; }
+function readSceneOrientation(scene) {
+  const settings = scene && has(scene, "settings")
+    ? quiet(() => scene.settings()) : null;
+  return settings && has(settings, "interfaceOrientation")
+    ? validOrientation(quiet(() => settings.interfaceOrientation())) : 0;
+}
+function frontmostOrientation() {
+  let foregroundApp = false, foreground = 0, frontBid = "";
+  const front = has(app(), "_accessibilityFrontMostApplication")
+    ? quiet(() => app()._accessibilityFrontMostApplication()) : null;
+  const bid = front && has(front, "bundleIdentifier")
+    ? quiet(() => front.bundleIdentifier()) : null;
+  // Exclude the hosted lease: only the actual fullscreen app selected by
+  // SpringBoard may determine the overlay direction (native comment).
+  if (bid && String(bid) !== "com.apple.springboard" &&
+      !(hosted && String(bid) === hosted.bid && frontApp !== String(bid))) {
+    foregroundApp = true; frontBid = String(bid);
+    for (const name of ["mainScene", "_mainScene", "scene"]) {
+      if (has(front, name)) {
+        foreground = readSceneOrientation(quiet(() => front[name]()));
+        if (foreground) return { direction: foreground, reason: "foreground.scene", frontBid };
+      }
+    }
+    // Native enumerates FBSceneManager scenesPassingTest: for a unique
+    // match; blocks cannot cross the JS bridge, so use the proven
+    // sceneWithIdentifier: route for the same foreground scene.
+    const mgr = quiet(() => cls("FBSceneManager").sharedInstance());
+    const scene = mgr && quiet(() => mgr.call("sceneWithIdentifier:",
+      "sceneID:" + frontBid + "-default"));
+    foreground = readSceneOrientation(scene);
+    if (foreground) return { direction: foreground, reason: "foreground.uniqueScene", frontBid };
+  }
+  const ws = ui ? ui.scene : windowScene();
+  const sceneDir = ws && has(ws, "interfaceOrientation")
+    ? validOrientation(quiet(() => ws.interfaceOrientation())) : 0;
+  const appDir = has(app(), "statusBarOrientation")
+    ? validOrientation(quiet(() => app().statusBarOrientation())) : 0;
+  // FPOrientationResolve, verbatim order.
+  const direction = foregroundApp && foreground ? foreground
+    : sceneDir ? sceneDir : appDir;
+  const reason = sceneDir
+    ? (foregroundApp ? "foregroundUnknown.windowScene" : "desktop.windowScene")
+    : appDir ? "application.current" : "unknown.retainViewport";
+  return { direction, reason, frontBid };
+}
+function logOrientation(source) {
+  const r = frontmostOrientation();
+  if (r.direction) currentOrientation = r.direction;
+  const sig = currentOrientation + "|" + r.reason + "|" + r.frontBid +
+              "|" + orientationNotification;
+  if (sig !== lastOrientationSig) {
+    lastOrientationSig = sig;
+    log("FlankPane: orientation detect direction", currentOrientation,
+        "reason", r.reason, "front", r.frontBid || "-",
+        "notification", orientationNotification, "source", source,
+        "(trigger-only landscape, no root container)");
+  }
+  if (ui && ui.trigger) layoutTrigger();
+}
+function scheduleOrientation(source) {
+  // Native FPSceneOrientationDidUpdate: pending-debounced, read committed
+  // frontmost settings 0.1s after the system transaction.
+  if (orientationPending) return;
+  orientationPending = true;
+  after(0.1, () => { orientationPending = false;
+    try { logOrientation(source); }
+    catch (e) { log("FlankPane orientation:", String(e)); } });
 }
 const iconCache = {};
 const iconOf = bid => iconCache[bid] || (iconCache[bid] = quiet(() =>
@@ -1130,11 +1211,34 @@ function layoutTrigger() {
   const [sw, sh] = screenSize();
   const thick = Math.min(24, Math.max(6, Number(readPref("triggerThickness")) || 12));
   const len = Math.min(160, Math.max(40, Number(readPref("triggerLength")) || 76));
-  const y = String(readPref("triggerPosition") || "右下角") === "右侧中部"
-    ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
-  ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
+  const middle = String(readPref("triggerPosition") || "右下角") === "右侧中部";
+  // Landscape step 2: ONLY the strip moves, straight on the pass-through
+  // window (no root container -- that swallowed desktop touches). The
+  // window stays in portrait coordinates; the landscape interface's
+  // right edge is the portrait top edge (direction 3, LandscapeRight)
+  // or bottom edge (direction 4, LandscapeLeft). Interface height is
+  // the portrait short side, so the along-edge offset uses sw.
+  if (currentOrientation === 3 || currentOrientation === 4) {
+    const along = middle ? Math.round(sw * 0.5 - len / 2) : sw - len - 110;
+    // Direction 3 maps interface (x,y) -> portrait (sw-y, sh-x): the
+    // strip lands on the top edge, x mirrored. Direction 4 maps
+    // (x,y) -> (y, x): bottom edge, x as-is.
+    const x = currentOrientation === 3 ? sw - along - len : along;
+    const y = currentOrientation === 3 ? 0 : sh - thick - 14;
+    ui.trigger.setFrame_([x, y, len, thick + 14]);
+  } else {
+    const y = middle ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
+    ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
+  }
   ui.trigger.setHidden_(readPref("trigger") === false);
   paintTrigger(); paintAreas();
+}
+// Inward swipe in interface coordinates, from portrait translation:
+// portrait right edge inward is -x; direction 3 (strip on top edge)
+// inward is +y; direction 4 (bottom edge) inward is -y.
+function triggerInward(t) {
+  return currentOrientation === 3 ? t[1]
+    : currentOrientation === 4 ? -t[1] : -t[0];
 }
 function layout() {
   if (!ui || !frame) return;
@@ -2129,7 +2233,7 @@ function onPan(g, kind) {
       if (triggerDrag.opened && !triggerDrag.wasShown) hideSidebar();
       triggerDrag = null; highlightSidebarAt(null); return;
     }
-    if (!triggerDrag.opened && t[0] <= -12 && state !== 3) {
+    if (!triggerDrag.opened && triggerInward(t) >= 12 && state !== 3) {
       triggerDrag.opened = true; showSidebar();
     }
     if (sidebarShown) {
@@ -2140,7 +2244,7 @@ function onPan(g, kind) {
       const hit = triggerDrag.hit, opened = triggerDrag.opened;
       triggerDrag = null; highlightSidebarAt(null);
       if (hit >= 0 && sidebarBids[hit]) { const r = sidebarRowFrame(hit); hideSidebar(); openPane(sidebarBids[hit], r); }
-      else if (!opened && t[0] < -20) showSidebar();
+      else if (!opened && triggerInward(t) > 20) showSidebar();
     }
     return;
   }
@@ -2295,6 +2399,7 @@ hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   try {
     frontApp = (display && has(display, "bundleIdentifier"))
       ? quiet(() => display.bundleIdentifier()) : null;
+    scheduleOrientation("front-change");
     if (hosted && frontApp !== hosted.bid) {
       after(0.4, () => reassert("front-change"));
       after(1.2, () => reassert("front-change-settled"));
@@ -2364,6 +2469,7 @@ function onSceneSettings(self, orig, settings, context, completion) {
     ? orig(intercepted || settings, context)
     : orig(intercepted || settings, context, completion);
   try {
+    scheduleOrientation("scene-settings");
     if (hosted && !updatingSettings && isHostedScene(self))
       reassertSoon("scene-settings");
   } catch (e) { log("FlankPane scene-settings:", String(e)); }
@@ -2375,6 +2481,18 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
 hook("FBScene", "updateSettings:withTransitionContext:",
      (self, orig, settings, context) =>
        onSceneSettings(self, orig, settings, context));
+// Native FPInstallOrientationHook: SBMainWorkspace orientation note,
+// original first, then record + debounced readback of committed settings.
+hook("SBMainWorkspace",
+     "noteInterfaceOrientationChanged:duration:updateMirroredDisplays:force:logMessage:",
+     (self, orig, direction, duration, mirrored, force, message) => {
+       orig(direction, duration, mirrored, force, message);
+       try {
+         const d = validOrientation(direction);
+         if (d) orientationNotification = d;
+         scheduleOrientation("workspace");
+       } catch (e) { log("FlankPane orientation note:", String(e)); }
+     });
 
 // ---- notification banner pull-down (native NotificationPullFloat) ----
 // Native FPNotificationFloat: the system owns the banner and its gestures;
@@ -3156,6 +3274,7 @@ onSwitch(on => {
 });
 after(1, () => { if (enabled) safe("build", build); });
 
+scheduleOrientation("load");
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
     "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard normal full-width bottom, chat flush kbTop, layout-switch frozen" + ")");
