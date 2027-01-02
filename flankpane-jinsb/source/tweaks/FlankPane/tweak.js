@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.0) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.1) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -32,7 +32,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -1028,31 +1028,98 @@ function notifBundleId(presentable) {
       bid === "com.apple.springboard") return null;
   return bid;
 }
-function bannerViewOf(presentable) {
+function classNameOf(obj) {
+  if (!obj) return "?";
+  const n = (has(obj, "className") && quiet(() => obj.className())) ||
+            quiet(() => obj.call("className")) || null;
+  return n ? String(n) : "?";
+}
+function usableView(view) {
+  // respondsToSelector_ takes the real selector, not the bridge name:
+  // has(view, "addGestureRecognizer_") was always false on device (v0.7.0
+  // "no banner view" even though the bundle id read fine via the same vc).
+  return view && has(view, "addGestureRecognizer:") ? view : null;
+}
+function viewOfVC(vc) {
+  if (!vc) return null;
+  return usableView(has(vc, "viewIfLoaded") ? quiet(() => vc.viewIfLoaded()) : null) ||
+         usableView(has(vc, "view") ? quiet(() => vc.view()) : null);
+}
+function findBannerViewInWindows() {
+  // Last resort: walk the app windows' subviews (bounded) for a view whose
+  // class name says notification/banner, near the top of the screen.
+  const wins = has(app(), "windows") ? quiet(() => app().windows()) : null;
+  let found = null, seen = 0;
+  const walk = (view, depth) => {
+    if (found || !view || depth > 6 || seen++ > 400) return;
+    const name = classNameOf(view);
+    if (/Notification|Banner/.test(name) && !/Window/.test(name)) {
+      const f = has(view, "frame") ? parseFrame(quiet(() => view.frame())) : null;
+      if (!f || f[1] < 200) { found = view; return; }
+    }
+    const subs = has(view, "subviews") ? quiet(() => view.subviews()) : null;
+    each(subs, sub => walk(sub, depth + 1));
+  };
+  each(wins, w => walk(w, 0));
+  return usableView(found);
+}
+function bannerViewOf(destination, presentable) {
   const vc = has(presentable, "notificationViewController")
     ? quiet(() => presentable.notificationViewController()) : null;
-  const view = (vc && has(vc, "view") ? quiet(() => vc.view()) : null) ||
-               (has(presentable, "view") ? quiet(() => presentable.view()) : null);
-  return view && has(view, "addGestureRecognizer_") ? view : null;
+  let view = viewOfVC(vc);
+  if (view) return { view, via: "notificationVC.view" };
+  view = viewOfVC(presentable);
+  if (view) return { view, via: "presentable.view" };
+  const presented = destination && has(destination, "presentedPresentable")
+    ? quiet(() => destination.presentedPresentable()) : null;
+  view = viewOfVC(presented) ||
+    viewOfVC(presented && has(presented, "notificationViewController")
+      ? quiet(() => presented.notificationViewController()) : null);
+  if (view) return { view, via: "destination.presentedPresentable" };
+  const kids = vc && has(vc, "childViewControllers")
+    ? quiet(() => vc.childViewControllers()) : null;
+  each(kids, kid => { if (!view) view = viewOfVC(kid); });
+  if (view) return { view, via: "childViewController.view" };
+  view = findBannerViewInWindows();
+  if (view) return { view, via: "window subview search" };
+  return { view: null, via: "none (presentable " + classNameOf(presentable) +
+           ", vc " + classNameOf(vc) + ")" };
+}
+function attachNotifPull(view) {
+  let attached = false;
+  const existing = has(view, "gestureRecognizers")
+    ? quiet(() => view.gestureRecognizers()) : null;
+  each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
+  if (attached) return true;
+  const g = gesture("UIPanGestureRecognizer", "fp-notif-pull", view);
+  if (g && has(g, "setCancelsTouchesInView:"))
+    quiet(() => g.setCancelsTouchesInView_(false));
+  return !!g;
 }
 function onBannerAppear(destination, presentable) {
   if (pref("notificationPull") === false) return;
   const bid = notifBundleId(presentable);
   if (!bid) { log("FlankPane: notification banner, no bundle id read; leaving native"); return; }
   if (!build()) return;
-  const view = bannerViewOf(presentable);
   notifBanner = { bid, destination, presentable };
-  log("FlankPane: notification banner", bid, view ? "(pull down to float)" : "(no banner view; log only)");
-  if (!view) return;
-  // One recognizer per banner view: skip if ours is already attached.
-  let attached = false;
-  const existing = has(view, "gestureRecognizers")
-    ? quiet(() => view.gestureRecognizers()) : null;
-  each(existing, g => { if (quiet(() => g.name()) === "fp-notif-pull") attached = true; });
-  if (attached) return;
-  const g = gesture("UIPanGestureRecognizer", "fp-notif-pull", view);
-  // Do not swallow the banner's own tap/swipe handling.
-  if (g && has(g, "setCancelsTouchesInView_")) quiet(() => g.setCancelsTouchesInView_(false));
+  const found = bannerViewOf(destination, presentable);
+  log("FlankPane: notification banner", bid,
+      found.view ? "(pull down to float; view " + classNameOf(found.view) +
+                   " via " + found.via + ")"
+                 : "(no banner view; " + found.via + "; retrying)");
+  if (found.view) { attachNotifPull(found.view); return; }
+  // The banner view may not be in the hierarchy yet at appear time: retry
+  // once shortly after, only if this banner is still the current one.
+  after(0.35, () => {
+    try {
+      if (!notifBanner || notifBanner.presentable !== presentable) return;
+      const retry = bannerViewOf(destination, presentable);
+      log("FlankPane: notification banner retry", bid,
+          retry.view ? "(view " + classNameOf(retry.view) + " via " + retry.via + ")"
+                     : "(still no banner view; " + retry.via + ")");
+      if (retry.view) attachNotifPull(retry.view);
+    } catch (e) { log("FlankPane banner retry:", String(e)); }
+  });
 }
 function onNotifPull(g) {
   const state = Number(quiet(() => g.state()));   // 3 ended, 4 cancelled, 5 failed
