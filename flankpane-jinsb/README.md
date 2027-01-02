@@ -1,4 +1,4 @@
-# FlankPane for jinsb（插件源版 v0.3.4）
+# FlankPane for jinsb（插件源版 v0.3.5）
 
 FlankPane 浮窗从 iOS 16 RootHide（432）移植到 iOS 27 jinsb：**插件源形式**，未修改的 jinsb 就能装，不用 fork、不用重新编译 jinsb。行为和默认值按原生版 `FPPreferencesDefaults.h` / `FPSidebarPolicy.h`。
 

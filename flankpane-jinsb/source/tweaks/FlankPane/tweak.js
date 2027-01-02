@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -22,7 +22,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.4";
+const VERSION = "0.3.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -631,14 +631,54 @@ hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
     after(1.2, () => reassert("front-change-settled"));
   }
 });
-// Any scene-settings update while the pane is up may be the system resetting
-// our hosted scene (background app opened/closed, home, switcher). Debounced
-// reassert puts it back; reassert writes only on drift, so no feedback loop,
-// and our own updateSettings is flagged out. Object identity is not trusted
-// (pump proxies), so this fires for any scene and reassert no-ops if correct.
+// Intercept, don't repair: while the pane is up, the system periodically
+// tries to reset the hosted scene to full screen (background app opened and
+// closed, home, switcher). Like native FlankPane (and MilkyWay's native
+// hook), rewrite the incoming settings to the pane's target BEFORE orig
+// runs, so the canvas never goes wrong and there is no flash of repair.
+// The hosted scene is recognised by its identifier (object identity is not
+// trusted through pump proxies); if that fails, the debounced reassert
+// below still fixes it after the fact as a fallback.
+let interceptCount = 0;
+function isHostedScene(self) {
+  if (!hosted || !self) return false;
+  const id = (has(self, "identifier") && quiet(() => self.identifier())) ||
+             (has(self, "sceneIdentifier") && quiet(() => self.sceneIdentifier()));
+  return !!id && String(id).indexOf(hosted.bid) >= 0;
+}
+function interceptSettings(self, settings) {
+  if (!hosted || minimizedBid || !frame || updatingSettings || !settings) return null;
+  if (!isHostedScene(self)) return null;
+  const [sw] = screenSize(), sceneH = sceneTargetH();
+  const curFg = has(settings, "isForeground") ? !!quiet(() => settings.isForeground()) : null;
+  const curFrame = has(settings, "frame") ? quiet(() => settings.frame()) : null;
+  const curOccluded = has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null;
+  const frameOk = curFrame && Math.round(curFrame[0]) === 0 && Math.round(curFrame[1]) === 0 &&
+                  Math.round(curFrame[2]) === sw && Math.round(curFrame[3]) === sceneH;
+  if (curFg === true && frameOk && !curOccluded) return null;   // already ours
+  const copy = quiet(() => settings.mutableCopy());
+  if (!copy) return null;
+  safe("intercept settings", () => {
+    if (has(copy, "setForeground:")) copy.setForeground_(true);
+    if (has(copy, "setOccluded:")) copy.setOccluded_(false);
+    if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
+    if (has(copy, "setFrame:")) copy.setFrame_([0, 0, sw, sceneH]);
+  });
+  interceptCount++;
+  if (interceptCount <= 5 || interceptCount % 50 === 0)
+    log("FlankPane: scene settings intercepted (#" + interceptCount + ") fg", curFg,
+        "frame", curFrame ? curFrame.map(n => Math.round(n)).join(",") : "?",
+        "-> fg true frame 0,0," + sw + "," + sceneH);
+  return copy;
+}
 hook("FBScene", "updateSettings:withTransitionContext:completion:",
      (self, orig, settings, context, completion) => {
-       const r = orig(settings, context, completion);
+       let intercepted = null;
+       try { intercepted = interceptSettings(self, settings); }
+       catch (e) { log("FlankPane intercept:", String(e)); }
+       const r = orig(intercepted || settings, context, completion);
+       // Fallback only: view attachment/alpha and any scene we could not
+       // identify. Settings already intercepted need no repair (no drift).
        if (hosted && !minimizedBid && !updatingSettings) reassertSoon("scene-settings");
        return r;
      });
