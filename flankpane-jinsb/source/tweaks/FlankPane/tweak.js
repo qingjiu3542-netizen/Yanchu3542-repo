@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.12";
+const VERSION = "1.6.13";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -923,11 +923,12 @@ function build() {
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
   // Tap top or bottom = minimize (Perez: minimize is closing the pane;
   // the sidebar reopens it); pan on either drags the window.
-  // DebugWindowGestureAreas paints top purple / bottom orange 0.32 with a
-  // 1pt border; normally near-clear black 0.012 -- NOT clearColor, because
-  // the pass-through window lets touches fall through fully transparent
-  // views (native FPEnableTransparentLayerHitTesting / 0.012 card), which
-  // is why gestures died when debug was off. Debug only changes paint.
+  // DebugWindowGestureAreas paints top purple / bottom orange 0.32;
+  // normally truly clear (near-clear black read as a grey patch on light
+  // content, Perez). Touch is preserved the native way:
+  // FPEnableTransparentLayerHitTesting sets layer hitTestsAsOpaque, so
+  // the compositor hit-tests the clear layer as opaque. Debug only
+  // changes paint.
   ui.areaTop = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
   ui.areaBottom = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
   [ui.areaTop, ui.areaBottom].forEach(a => { a.setHidden_(true); win.addSubview_(a); });
@@ -983,10 +984,9 @@ function build() {
   win.addSubview_(ui.appPanel);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
-  // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42
-  // with a 1pt border; normally black 0.012, NOT clearColor -- the
-  // pass-through window lets touches fall through fully transparent views,
-  // which is why the trigger would not swipe out with debug off.
+  // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42;
+  // normally truly clear + hitTestsAsOpaque (see paintAreas), so no grey
+  // patch at the bottom-right and the swipe still lands.
   paintTrigger();
   ui.trigger.setClipsToBounds_(true);
   win.addSubview_(ui.trigger);
@@ -994,9 +994,10 @@ function build() {
   gesture("UIPanGestureRecognizer", "fp-trigger-pan", ui.trigger);
 
   // Notification pull capture strip: whole banner, in our own
-  // window. Black 0.012 (hit-testable in the pass-through window, invisible).
+  // window. Truly clear + hitTestsAsOpaque, same as the gesture areas.
   ui.notifCapture = cls("UIView").alloc().initWithFrame_([0, 0, sw, 44]);
-  ui.notifCapture.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.012));
+  ui.notifCapture.setBackgroundColor_(color("clearColor"));
+  enableTransparentHit(ui.notifCapture);
   ui.notifCapture.setHidden_(true);
   win.addSubview_(ui.notifCapture);
   gesture("UIPanGestureRecognizer", "fp-notif-pull", ui.notifCapture);
@@ -1023,33 +1024,50 @@ function raiseAreas() {
   if (ui.trigger) ui.window.bringSubviewToFront_(ui.trigger);
   if (ui.notifCapture) ui.window.bringSubviewToFront_(ui.notifCapture);
 }
+// Native FPEnableTransparentLayerHitTesting: a fully clear layer still
+// participates in compositor hit testing when hitTestsAsOpaque is set --
+// no visible tint needed. Guarded by the real selector (bridge name
+// would always read false); alpha/interaction stay on.
+function enableTransparentHit(view) {
+  if (!view) return;
+  quiet(() => view.setAlpha_(1));
+  quiet(() => view.setUserInteractionEnabled_(true));
+  const layer = quiet(() => view.layer());
+  if (layer && has(layer, "setHitTestsAsOpaque:"))
+    quiet(() => layer.setHitTestsAsOpaque_(true));
+}
 function paintTrigger() {
   if (!ui || !ui.trigger) return;
   const debug = readPref("debugTriggerArea") === true;
+  enableTransparentHit(ui.trigger);
   ui.trigger.setBackgroundColor_(debug
     ? color("systemBlueColor").colorWithAlphaComponent_(0.42)
-    : color("blackColor").colorWithAlphaComponent_(0.012));
+    : color("clearColor"));
   // No layer border color: that CF type cannot cross the JS bridge safely;
   // resident mode crashed SpringBoard there (v1.1.0 photo). Background only.
 }
 // Native DebugWindowGestureAreas: top systemPurple / bottom systemOrange
-// 0.32 + 1pt border; off = black 0.012 (hit-testable, invisible). The
-// switch only changes paint, never hidden/interaction.
+// 0.32; off = truly clear + hitTestsAsOpaque. The switch only changes
+// paint, never hidden/interaction.
 function paintAreas() {
   if (!ui || !ui.areaTop) return;
   const debug = readPref("debugWindowGestureAreas") === true;
   const paint = (view, name) => {
+    enableTransparentHit(view);
     view.setBackgroundColor_(debug
       ? color(name).colorWithAlphaComponent_(0.32)
-      : color("blackColor").colorWithAlphaComponent_(0.012));
+      : color("clearColor"));
     // background-only debug paint; no layer border color (crash above)
   };
   paint(ui.areaTop, "systemPurpleColor");
   paint(ui.areaBottom, "systemOrangeColor");
-  // Native corner debug paint: systemOrange .20; off = black .012.
-  (ui.corners || []).forEach(c => c.setBackgroundColor_(debug
-    ? color("systemOrangeColor").colorWithAlphaComponent_(0.20)
-    : color("blackColor").colorWithAlphaComponent_(0.012)));
+  // Native corner debug paint: systemOrange .20; off = truly clear.
+  (ui.corners || []).forEach(c => {
+    enableTransparentHit(c);
+    c.setBackgroundColor_(debug
+      ? color("systemOrangeColor").colorWithAlphaComponent_(0.20)
+      : color("clearColor"));
+  });
 }
 function layoutTrigger() {
   if (!ui) return;
