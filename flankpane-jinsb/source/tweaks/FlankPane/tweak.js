@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.8) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.9) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.8";
+const VERSION = "0.7.9";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -835,6 +835,11 @@ function minimizePane() {
   // No backgrounded/occluded scene writes -- true-background minimize
   // rebooted the phone. Sidebar tap reopens the app from scratch.
   if (!openBid || !ui) return;
+  // v0.7.9 double insurance: no minimize path (area tap is the only
+  // caller today) may close the pane right after a notification pull.
+  if (Date.now() < notifSuppressAreaUntil) {
+    log("FlankPane: minimize suppressed after notification pull"); return;
+  }
   const bid = openBid;
   resetKeyboardState();
   saveFrame();
@@ -1353,6 +1358,7 @@ function dismissBanner(destination, presentable) {
   return done;
 }
 let notifPullLoggedDy = -999;
+let notifPullArmed = false;
 let notifSuppressAreaUntil = 0; // v0.7.8: finger still down at commit
 function onNotifPull(g) {
   const state = Number(quiet(() => g.state()));   // 1 began 2 changed 3 ended 4 cancelled 5 failed
@@ -1363,14 +1369,20 @@ function onNotifPull(g) {
   // Diagnostics (v0.7.4): v0.7.1's pull never fired on device with no log
   // at all, so every phase logs -- began/ended/cancelled always, changed
   // only when dy moves >= 12pt since the last log (no log spam).
-  if (state === 1) { notifPullLoggedDy = y;
+  if (state === 1) { notifPullLoggedDy = y; notifPullArmed = false;
     log("FlankPane: notification pull began dy", Math.round(y)); return; }
   if (state === 2) {
     if (Math.abs(y - notifPullLoggedDy) >= 12) { notifPullLoggedDy = y;
       log("FlankPane: notification pull changed dy", Math.round(y)); }
-    // Commit during changed (v0.7.5): waiting for release felt like several
-    // pulls on device. Same native rule, just earlier.
-    if (y > 0 && y > Math.abs(x) && y >= 24) commitNotifPull(x, y);
+    // v0.7.9 root fix: do NOT commit during changed. v0.7.5 committed
+    // mid-pull and v0.7.8's suppression window still failed on device --
+    // the pane opened under the finger and the release/minimize race
+    // closed it again. Native commits on release (FPNCPanRelease); the
+    // finger is gone before the pane appears, so nothing can land on it.
+    if (y > 0 && y > Math.abs(x) && y >= 24 && !notifPullArmed) {
+      notifPullArmed = true;
+      log("FlankPane: notification pull armed dy", Math.round(y), "(release to open)");
+    }
     return;
   }
   if (state !== 3 && state !== 4) {
@@ -1390,11 +1402,9 @@ function commitNotifPull(x, y) {
   const bid = notifBanner.bid, destination = notifBanner.destination,
         presentable = notifBanner.presentable, payload = notifBanner.payload;
   notifBanner = null;
-  // v0.7.8 (device log 0.7.7): commit fires during changed, finger still
-  // down; pane opens under the finger and the release lands on the top
-  // area tap -> minimized instantly, so the first pull looks like it
-  // failed. Suppress area gestures briefly after a notification commit.
-  notifSuppressAreaUntil = Date.now() + 1200;
+  // Commit now fires on release (v0.7.9); suppression stays as double
+  // insurance, extended to 2.5s to cover the open animation + hosting.
+  notifSuppressAreaUntil = Date.now() + 2500;
   hideNotifCapture("pull-down commit");
   log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
   // Build the response context BEFORE dismissing (native order), deliver
