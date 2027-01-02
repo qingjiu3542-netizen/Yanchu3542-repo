@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.4.7";
+const VERSION = "1.4.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -677,7 +677,14 @@ function layerAnim(view, key, path, from, to, dur, curve) {
     // Native animates the viewport with the keyboard's own duration/curve
     // ((curve&7)<<16); curve 7 is the keyboard curve, approximated by its
     // cubic-bezier control points. Other curves map to the named functions.
-    let tf = curve === 7 && quiet(() => cls("CAMediaTimingFunction")
+    // Curve 8: spring overshoot without CASpringAnimation (rebooted in
+    // v0.8.0). Cubic-bezier y > 1 overshoots past the end value then
+    // settles back -- easeOutBack (0.34, 1.56, 0.64, 1) peaks ~10% past
+    // target, matching native damping .60 overshoot (~9.5%). Same safe
+    // functionWithControlPoints route as the keyboard curve above.
+    let tf = curve === 8 && quiet(() => cls("CAMediaTimingFunction")
+      .call("functionWithControlPoints::::", 0.34, 1.56, 0.64, 1));
+    if (!tf && curve === 7) tf = quiet(() => cls("CAMediaTimingFunction")
       .call("functionWithControlPoints::::", 0.38, 0.7, 0.125, 1));
     if (!tf) tf = quiet(() => cls("CAMediaTimingFunction").call("functionWithName:",
       curve === 0 ? "easeInEaseOut" : curve === 1 ? "easeIn" :
@@ -697,8 +704,9 @@ function animatePaneIn() {
   // throughout. The launch cover plays this opening once when it becomes
   // visible (beginLaunchCoverOpeningIfVisible); mounting the real app does
   // NOT replay it. Safe JS equivalent: layer-only CABasicAnimation scale +
-  // translation (spring approximated by easeOut; CASpringAnimation rebooted
-  // the phone in v0.8.0, never reintroduce it).
+  // translation with curve 8 spring-overshoot timing (bezier y>1, ~10%
+  // overshoot = native damping .60; CASpringAnimation rebooted the phone
+  // in v0.8.0, never reintroduce it). Plain easeOut felt stiff (v1.4.7).
   if (!ui) return;
   paneClosing = false;
   clearLayerAnims(ui.pane, ["fp.min.scale", "fp.min.opacity"]);
@@ -707,10 +715,10 @@ function animatePaneIn() {
   const [sw, sh] = screenSize();
   const cx = frame ? frame[0] + frame[2] / 2 : sw / 2;
   const cy = frame ? frame[1] + frame[3] / 2 : sh / 2;
-  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.01, 1, 0.7);
-  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", sw - cx, 0, 0.7);
-  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", sh - cy, 0, 0.7);
-  log("FlankPane: launch opening corner pop .70s scale .01 from bottom-right");
+  layerAnim(ui.pane, "fp.appear.scale", "transform.scale", 0.01, 1, 0.7, 8);
+  layerAnim(ui.pane, "fp.appear.tx", "transform.translation.x", sw - cx, 0, 0.7, 8);
+  layerAnim(ui.pane, "fp.appear.ty", "transform.translation.y", sh - cy, 0, 0.7, 8);
+  log("FlankPane: launch opening corner pop .70s scale .01 from bottom-right spring overshoot");
   after(0.75, () => { if (token === paneAnimToken && ui)
     clearLayerAnims(ui.pane, ["fp.appear.scale", "fp.appear.tx", "fp.appear.ty"]); });
 }
