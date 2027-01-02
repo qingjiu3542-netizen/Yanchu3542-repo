@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.5";
+const VERSION = "1.6.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -1403,37 +1403,47 @@ function allApps() {
   const add = (bid, name, obj) => {
     bid = String(bid || "");
     if (!isRealAppId(bid) || found.has(bid)) return;
-    // Placeholder-icon internal apps have no desktop icon: whitelist
-    // gate (already-pinned stay listable so they can be removed).
-    if (visible.size && !visible.has(bid) && !pinnedSet.has(bid)) return;
     const type = obj ? probe(obj, "applicationType") : null;
     if (type && type !== "System" && type !== "User") return;   // Internal/extension etc.
-    // Placeholder / hidden / non-launchable entries (wireframe icons in
-    // the v1.6.2 photo) -- probe every flag the object offers.
+    const sysFlag = obj ? probe(obj, "isSystemApplication") : null;
+    const system = type ? type === "System"
+      : (sysFlag !== null && sysFlag !== undefined ? !!sysFlag : bid.indexOf("com.apple.") === 0);
+    // Whitelist gates SYSTEM apps only (v1.6.6, Perez "少了很多应用"):
+    // SBIconView only renders on-screen icons and the icon-model probe
+    // can come back partial, so gating user apps on it dropped real
+    // installed apps. User apps are all accepted below; system apps
+    // still need a desktop icon (already-pinned stay listable).
+    if (system && visible.size && !visible.has(bid) && !pinnedSet.has(bid)) return;
     if (obj) {
-      for (const flag of ["isHidden", "isPlaceholder", "isRemoved", "isRestricted",
+      for (const flag of ["isPlaceholder", "isRemoved",
                           "isLaunchProhibited", "isWebApplication", "isNewsstand",
                           "isFolder", "isDownloading", "isAppClip", "isWatchKitApp"])
         if (probe(obj, flag)) return;
-      for (const flag of ["isInstalled", "isLaunchable", "launchable",
-                          "isVisible", "visible", "isDisplayable"])
-        if (probe(obj, flag) === false) return;
+      // Hidden/restricted/not-displayable only disqualify system entries;
+      // a user app hidden from the home screen is still a real app.
+      if (system) {
+        for (const flag of ["isHidden", "isRestricted"])
+          if (probe(obj, flag)) return;
+        for (const flag of ["isInstalled", "isLaunchable", "launchable",
+                            "isVisible", "visible", "isDisplayable"])
+          if (probe(obj, flag) === false) return;
+      }
       const path = probe(obj, "bundlePath") ||
         (probe(obj, "bundleURL") && String(probe(obj, "bundleURL")));
       if (path && !isRealAppPath(path)) return;   // system service, not an app
     }
     name = String(name || "").trim();
     if (!name || name === bid) name = String(appName(bid) || "").trim();
-    if (!name || name === bid) return;                          // no real display name: not an app
+    if (!name || name === bid) {
+      if (system) return;                       // no real display name: not an app
+      name = bid.split(".").pop();              // user app: last segment beats dropping it
+    }
     const icon = iconOf(bid);
-    if (!icon) return;                                          // no app icon: not a launchable app
+    if (!icon && system) return;                // system: no icon = placeholder service
     // Placeholder-icon tell: asset name mentions placeholder/generic.
-    const asset = quiet(() => icon.imageAsset && icon.imageAsset() &&
+    const asset = icon && quiet(() => icon.imageAsset && icon.imageAsset() &&
       icon.imageAsset().assetName && icon.imageAsset().assetName());
-    if (asset && /placeholder|generic|defaulticon/i.test(String(asset))) return;
-    const sysFlag = obj ? probe(obj, "isSystemApplication") : null;
-    const system = type ? type === "System"
-      : (sysFlag !== null && sysFlag !== undefined ? !!sysFlag : bid.indexOf("com.apple.") === 0);
+    if (system && asset && /placeholder|generic|defaulticon/i.test(String(asset))) return;
     // Canonical-id score for name dedupe: fewer/shorter segments win
     // (com.apple.Home beats com.apple.Home.HomeUIService duplicates).
     const score = bid.split(".").length * 100 + bid.length;
@@ -1448,7 +1458,9 @@ function allApps() {
       if (found.size) break;
     }
   });
-  if (!found.size) safe("all apps LS", () => {
+  // Always merge LS too (v1.6.6): either enumeration alone can be
+  // partial, which read as "少了很多应用"; add() dedupes by bundle id.
+  safe("all apps LS", () => {
     const ws = cls("LSApplicationWorkspace").call("defaultWorkspace");
     each(ws.allApplications(), a => add(has(a, "bundleIdentifier") && quiet(() => a.bundleIdentifier()),
       (has(a, "localizedName") && quiet(() => a.localizedName())) ||
@@ -1456,11 +1468,11 @@ function allApps() {
   });
   // Fallback: pinned/recents are always listable (same real-app filter).
   [...pinnedApps(), ...String(readPref("recents") || "").split(",")].forEach(b => add(b && b.trim(), null, null));
-  // Dedupe by display name within system/user (家庭 x3, 钱包 x4 in the
+  // Dedupe system apps by display name (家庭 x3, 钱包 x4 in the
   // photo): keep the most canonical bundle id for each name.
   const byName = new Map();
   for (const a of found.values()) {
-    const key = (a.system ? "sys:" : "user:") + a.name.toLowerCase().replace(/\s+/g, "");
+    const key = a.system ? "sys:" + a.name.toLowerCase().replace(/\s+/g, "") : "user:" + a.bid;
     const prev = byName.get(key);
     if (!prev || a.score < prev.score) byName.set(key, a);
   }
