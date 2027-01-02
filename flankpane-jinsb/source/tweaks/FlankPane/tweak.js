@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.8.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.8.5) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.8.4";
+const VERSION = "0.8.5";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -563,7 +563,11 @@ function build() {
   ui.backdrop.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.10));
   ui.backdrop.setHidden_(true);
   win.addSubview_(ui.backdrop);
-  gesture("UITapGestureRecognizer", "fp-backdrop", ui.backdrop);
+  ui.backdrop.setUserInteractionEnabled_(true);
+  const backdropTap = gesture("UITapGestureRecognizer", "fp-backdrop", ui.backdrop);
+  quiet(() => backdropTap.setCancelsTouchesInView_(false));
+  quiet(() => backdropTap.setDelaysTouchesBegan_(false));
+  quiet(() => backdropTap.setDelaysTouchesEnded_(false));
   ui.sidebar = cls("UIView").alloc().initWithFrame_([0, 0, 64, 100]);
   ui.sidebar.setClipsToBounds_(true);
   ui.sidebar.layer().setCornerRadius_(22);
@@ -701,6 +705,7 @@ function sidebarApps() {
   return list.slice(0, 8);
 }
 function hideSidebar() {
+  if (sidebarShown) log("FlankPane: sidebar hidden (tap outside / parked)");
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
   if (!quiet(() => ui.sidebar.isHidden())) {
@@ -768,9 +773,16 @@ function showSidebar() {
   // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
   ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.sidebar.setFrame_([railX, railY, w, h]);
+  ui.sidebar.setUserInteractionEnabled_(true);
+  // Backdrop must cover the whole screen and sit above pane/areas/trigger
+  // (only the rail above it), or tap-outside falls through to the pane /
+  // trigger strip and the rail never auto-collapses. Reset its frame and
+  // transform every show -- it was built once at the first screen size.
+  ui.backdrop.setTransform_([1, 0, 0, 1, 0, 0]);
+  ui.backdrop.setFrame_([0, 0, sw, sh]);
+  ui.backdrop.setUserInteractionEnabled_(true);
   ui.window.bringSubviewToFront_(ui.backdrop);
   ui.window.bringSubviewToFront_(ui.sidebar);
-  ui.window.bringSubviewToFront_(ui.trigger);
   ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
@@ -784,6 +796,21 @@ function showSidebar() {
     ui.backdrop.setAlpha_(1);
   });
   sidebarShown = true;
+  const token = sidebarToken;
+  // Settle reassert: if the slide-in animation's model/presentation state
+  // drifted (beginsFromCurrentState + a previous hide in flight), the rail
+  // could rest a few pt off the edge / partly off-screen. Pin the final
+  // geometry once the .42s animation is done, token-guarded.
+  after(0.44, () => { if (token === sidebarToken && ui && sidebarShown) {
+    ui.sidebar.setTransform_([1, 0, 0, 1, 0, 0]);
+    ui.sidebar.setFrame_([railX, railY, w, h]);
+    ui.sidebar.setAlpha_(1);
+    ui.backdrop.setFrame_([0, 0, sw, sh]);
+    ui.backdrop.setAlpha_(1);
+    ui.window.bringSubviewToFront_(ui.backdrop);
+    ui.window.bringSubviewToFront_(ui.sidebar);
+    log("FlankPane: sidebar settled x", railX, "right margin 8");
+  } });
   log("FlankPane: sidebar shown", bids.join(","));
 }
 function highlightSidebarAt(point) {
