@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.5";
+const VERSION = "1.3.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -381,7 +381,7 @@ function setForeground(scene, value, quietLog) {
 // full width) because the app never relaid out for the full-screen
 // frame. Re-sending the final frame/display at handoff settle makes
 // the app recompute against the real canvas height.
-function forceSceneRelayout() {
+function forceSceneRelayout(toggle) {
   if (!hosted) return;
   safe("force scene relayout", () => {
     const current = hosted.scene.settings();
@@ -403,14 +403,24 @@ function forceSceneRelayout() {
       // that layout inside the 874 frame. Toggle height by 1pt first,
       // then send the exact final frame: two real transactions, final
       // geometry exact, app recomputes against the real canvas.
-      const nudge = target.slice(); nudge[3] = Math.max(1, target[3] - 1);
-      const first = settings.mutableCopy();
-      if (has(first, "setFrame:")) first.setFrame_(nudge);
-      hosted.scene.call("updateSettings:withTransitionContext:", first, null);
-      if (has(settings, "setFrame:")) settings.setFrame_(target);
+      // BUT the toggle must run BEFORE the keyboard presents (callers
+      // pre-switch before orig): v1.3.5 toggled at handoff settle,
+      // after WeChat had computed its input lift against the full
+      // frame, and the 873->874 scene resize made it drop that lift
+      // (chat box covered again, no new keyboard frame follows to
+      // recompute). Settle therefore re-sends exact settings only --
+      // diffed away, disturbing nothing.
+      if (toggle) {
+        const nudge = target.slice(); nudge[3] = Math.max(1, target[3] - 1);
+        const first = settings.mutableCopy();
+        if (has(first, "setFrame:")) first.setFrame_(nudge);
+        hosted.scene.call("updateSettings:withTransitionContext:", first, null);
+        if (has(settings, "setFrame:")) settings.setFrame_(target);
+      }
       hosted.scene.call("updateSettings:withTransitionContext:", settings, null);
     } finally { updatingSettings = false; }
-    log("FlankPane: scene relayout forced frame", target.join(","), "(1pt toggle)");
+    log("FlankPane: scene relayout forced frame", target.join(","),
+        toggle ? "(1pt toggle, pre-keyboard)" : "(exact, settle)");
   });
 }
 // The system resets the hosted scene's frame/foreground and the presentation
@@ -1830,6 +1840,11 @@ function setKeyboardFull(on, sync, keyWin) {
   kbTransitioning = true; kbHandoffFrom = oldKeys;
   setForeground(hosted.scene, true);  // scene frame + display follow
   layout();                           // pane, hosted bounds/centre/scale, areas
+  // Force the app's full-screen relayout NOW, before the keyboard
+  // presents (will-phase / didPresent pre-switch callers run us before
+  // orig): the 1pt toggle here makes Douyin recompute its sheet, and
+  // WeChat then computes its input lift once, against the final frame.
+  if (on) forceSceneRelayout(true);
   // Handoff morph (v1.3.2): model geometry is final, presentation
   // interpolates the WHOLE rect -- scale.x AND scale.y AND centre
   // translation -- from the old pane rect to the new one over the
@@ -1876,7 +1891,7 @@ function setKeyboardFull(on, sync, keyWin) {
     // 9:16 canvas (didPresent path) need one settled reassert against
     // the final scene + constant keyboard fit to lift against the
     // full-screen reference. No-op when nothing drifted.
-    if (hosted && frame) { forceSceneRelayout();
+    if (hosted && frame) { forceSceneRelayout(false);
       lastLayoutSig = ""; layout();   // bounds/centre/scale reassert, final canvas
       fitKeyboard(null, null, true);
       log("FlankPane: keyboard handoff settled", on ? "full-screen" : "9:16"); }
