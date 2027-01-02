@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.6.22";
+const VERSION = "1.6.23";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -138,10 +138,6 @@ let notifBanner = null;               // { bid, destination, presentable, payloa
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
 let lastLayoutSig = "";               // skip no-op layout: identity-reset sequence flashes in pump
-let overlayOrientation = 1, overlaySceneOrientation = 1; // native appliedOrientation/appliedSceneOrientation
-let orientationSyncToken = 0;
-let paneWide = 0, paneBaseOrientation = 1; // native fp388Wide/fp388Base: landscape-only hosted app
-const declaredMaskCache = {};
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -157,169 +153,11 @@ function windowScene() {
   return (mgr && quiet(() => mgr.embeddedDisplayWindowScene())) ||
          (mgr && quiet(() => mgr.activeDisplayWindowScene())) || null;
 }
-function physicalSize() {
-  // Native followOrientation frame: windowScene.coordinateSpace.bounds.
-  const s = ui ? ui.scene : windowScene();
-  const cs = s && has(s, "coordinateSpace") ? quiet(() => s.coordinateSpace()) : null;
-  const b = (cs && has(cs, "bounds") ? quiet(() => cs.bounds()) : null) ||
-            (s ? safe("screen bounds", () => s.screen().bounds()) : null);
-  if (b && b[2] > 0 && b[3] > 0) return [b[2], b[3]];
-  return [Number(device.width) || 390, Number(device.height) || 844];
-}
 function screenSize() {
-  // Logical root size in the applied orientation (native
-  // FPOrientationGeometryFor bounds): landscape foreground (game)
-  // swaps the axes, portrait is exactly as before.
-  const [pw, ph] = physicalSize();
-  return overlayOrientation >= 3 ? [Math.max(pw, ph), Math.min(pw, ph)]
-                                 : [Math.min(pw, ph), Math.max(pw, ph)];
-}
-function quarterTurns(d) { return d === 3 ? 1 : d === 4 ? -1 : d === 2 ? 2 : 0; }
-function readOrientation(obj) {
-  if (!obj || !has(obj, "interfaceOrientation")) return 0;
-  const v = Number(quiet(() => obj.interfaceOrientation()));
-  return v >= 1 && v <= 4 ? v : 0;
-}
-// Native FPFrontmostOrientation: the actual fullscreen app's scene
-// direction wins (SpringBoard's windowScene may stay portrait while a
-// game rotates); then the windowScene, then statusBarOrientation.
-// The hosted pane's own lease never counts as the fullscreen app.
-function frontmostOrientation() {
-  let foregroundApp = false;
-  const tryBid = bid => {
-    if (!bid || bid === "com.apple.springboard" || bid === openBid) return 0;
-    foregroundApp = true;
-    const scene = sceneOf(bid);
-    return readOrientation(scene && quiet(() => scene.settings()));
-  };
-  let d = 0;
-  safe("frontmost app", () => {
-    if (!has(app(), "_accessibilityFrontMostApplication")) return;
-    const fa = quiet(() => app()._accessibilityFrontMostApplication());
-    if (!fa) return;
-    for (const name of ["mainScene", "_mainScene", "scene"]) {
-      if (!has(fa, name)) continue;
-      d = readOrientation(quiet(() => { const sc = fa[name]();
-        return sc && quiet(() => sc.settings()); }));
-      if (d) return;
-    }
-    const bid = has(fa, "bundleIdentifier") && quiet(() => fa.bundleIdentifier());
-    if (bid) d = tryBid(String(bid));
-  });
-  if (d) return { d, why: "foreground.scene" };
-  if (frontApp) { d = tryBid(String(frontApp)); if (d) return { d, why: "foreground.scene" }; }
-  const sceneD = readOrientation(ui ? ui.scene : windowScene());
-  if (sceneD) return { d: sceneD,
-    why: foregroundApp ? "foregroundUnknown.windowScene" : "desktop.windowScene" };
-  const appD = has(app(), "statusBarOrientation")
-    ? Number(quiet(() => app().statusBarOrientation())) : 0;
-  return { d: appD >= 1 && appD <= 4 ? appD : overlayOrientation, why: "application.current" };
-}
-// Native FPWindow followOrientation: window frame stays the physical
-// coordinate space, the root view gets logical bounds, centred, and a
-// quarter-turn rotation. All pane/trigger/sidebar/panel geometry is
-// logical, so landscape is the same layout in swapped axes.
-function applyOrientation(reason) {
-  if (!ui || !ui.root || !enabled) return;
-  const found = frontmostOrientation(), d = found.d;
-  const sceneD = readOrientation(ui.scene) || 1;
-  if (!d || (d === overlayOrientation && sceneD === overlaySceneOrientation)) return;
-  if (openBid && frame) saveFrame();   // old-direction geometry first (native)
-  overlayOrientation = d; overlaySceneOrientation = sceneD;
-  const [pw, ph] = physicalSize(), [lw, lh] = screenSize();
-  const angle = (quarterTurns(d) - quarterTurns(sceneD)) * Math.PI / 2;
-  const cos = Math.round(Math.cos(angle)), sin = Math.round(Math.sin(angle));
-  safe("orientation follow", () => {
-    ui.window.setTransform_([1, 0, 0, 1, 0, 0]);
-    ui.window.setFrame_([0, 0, pw, ph]);
-    ui.root.setTransform_([1, 0, 0, 1, 0, 0]);
-    ui.root.setBounds_([0, 0, lw, lh]);
-    ui.root.setCenter_([pw / 2, ph / 2]);
-    ui.root.setTransform_([cos, sin, -sin, cos, 0, 0]);
-  });
-  log("FlankPane: orientation follow", d, found.why, reason || "",
-      "logical", lw + "x" + lh, "turns", quarterTurns(d) - quarterTurns(sceneD));
-  layoutTrigger();
-  if (ui.backdrop) ui.backdrop.setFrame_([0, 0, lw, lh]);
-  if (openBid) { frame = storedFrame(openBid) || defaultFrame();
-    lastLayoutSig = ""; layout(); }
-  if (sidebarShown) showSidebar(true);
-  if (appPanelShown) showAppPanel(appSearchText, true);
-  if (settingsShown) showSettingsPanel();
-}
-function scheduleOrientationSync() {
-  const token = ++orientationSyncToken;
-  after(0.1, () => { if (token === orientationSyncToken) applyOrientation("scene-settings"); });
-}
-// Native FP388DeclaredMask: signed bundle metadata only, never load
-// app code. Landscape-only declaration is the wide evidence.
-function declaredOrientationMask(bid) {
-  if (bid in declaredMaskCache) return declaredMaskCache[bid];
-  let mask = 0;
-  safe("declared orientations", () => {
-    const proxyCls = cls("LSApplicationProxy");
-    if (!has(proxyCls, "applicationProxyForIdentifier:")) return;
-    const proxy = proxyCls.call("applicationProxyForIdentifier:", bid);
-    if (!proxy || !has(proxy, "bundleURL")) return;
-    const url = quiet(() => proxy.bundleURL());
-    if (!url || (has(url, "isFileURL") && !quiet(() => url.isFileURL()))) return;
-    const bundle = cls("NSBundle").call("bundleWithURL:", url);
-    if (!bundle || !has(bundle, "objectForInfoDictionaryKey:")) return;
-    if (has(bundle, "bundleIdentifier") &&
-        String(quiet(() => bundle.bundleIdentifier())) !== bid) return;
-    const list = quiet(() => bundle.call("objectForInfoDictionaryKey:",
-      "UISupportedInterfaceOrientations~iphone")) ||
-      quiet(() => bundle.call("objectForInfoDictionaryKey:",
-      "UISupportedInterfaceOrientations"));
-    if (!list) return;
-    let out = 0, bad = false;
-    each(list, v => {
-      const name = String(v);
-      if (name === "UIInterfaceOrientationLandscapeRight") out |= 8;
-      else if (name === "UIInterfaceOrientationLandscapeLeft") out |= 16;
-      else if (name === "UIInterfaceOrientationPortrait") out |= 2;
-      else if (name === "UIInterfaceOrientationPortraitUpsideDown") out |= 4;
-      else bad = true;
-    });
-    if (!bad) mask = out;
-  });
-  declaredMaskCache[bid] = mask;
-  return mask;
-}
-// Native FP388Plan/FP388Pick: a transient player advertising landscape
-// never forces a portrait scene; only a landscape-only app (declared
-// and client mask both without portrait) or an already-wide scene
-// gets the wide canvas. Pick current, then preferred, then right.
-function planWide(bid, scene) {
-  const settings = scene && quiet(() => scene.settings());
-  const base = readOrientation(settings) || 1;
-  const client = scene && has(scene, "clientSettings")
-    ? quiet(() => scene.clientSettings()) : null;
-  const mask = client && has(client, "supportedInterfaceOrientations")
-    ? Math.min(30, Number(quiet(() => client.supportedInterfaceOrientations())) || 0) : 0;
-  const visible = readOrientation(client);
-  const preferred = client && has(client, "preferredInterfaceOrientation")
-    ? Number(quiet(() => client.preferredInterfaceOrientation())) || 0 : 0;
-  const declared = declaredOrientationMask(bid);
-  const evidence = declared && !(declared & 6) && (!mask || !(mask & 6))
-    ? (mask ? mask & declared : declared) : 0;
-  let wide = 0;
-  if (base === 3 || base === 4) wide = base;
-  else if (base === 1 && evidence && !(evidence & ~24) && (evidence & 24)) {
-    if ((visible === 3 || visible === 4) && (evidence & (1 << visible))) wide = visible;
-    else if ((preferred === 3 || preferred === 4) && (evidence & (1 << preferred))) wide = preferred;
-    else wide = (evidence & 8) ? 3 : 4;
-  }
-  if (wide && wide !== base && settings) {
-    // Cold launch has no scene yet: keep the declared wide plan for the
-    // opening frame; host() replans with the real settings and only
-    // then can the writable check veto it.
-    const probe = quiet(() => settings.mutableCopy());
-    if (!probe || !has(probe, "setInterfaceOrientation:")) wide = 0;
-  }
-  if (wide) log("FlankPane: landscape plan", bid, "base", base, "wide", wide,
-      "declared", declared, "mask", mask);
-  return { wide, base };
+  const s = ui ? ui.scene : windowScene();
+  const b = s ? safe("screen bounds", () => s.screen().bounds()) : null;
+  if (b && b[2] > 0) return [Math.min(b[2], b[3]), Math.max(b[2], b[3])];
+  return [Number(device.width) || 390, Number(device.height) || 844];
 }
 const iconCache = {};
 const iconOf = bid => iconCache[bid] || (iconCache[bid] = quiet(() =>
@@ -331,14 +169,8 @@ function appName(bid) {
 }
 
 // ---- geometry memory (RememberWindowGeometry, per bundle) ----
-function aspectRatio() {              // h/w: strict 9:16 pane; a landscape-only
-  return paneWide ? 9 / 16 : 16 / 9;  // game gets the native 16:9 wide viewport
-}
-function minPaneWidth() { return paneWide ? 240 : 160; }
-function geometryKey(bid) {
-  // Native per-orientation geometry keys; plain bid stays the legacy
-  // portrait-desktop portrait-app slot so saved frames survive.
-  return bid + (overlayOrientation >= 3 ? ".landscape" : "") + (paneWide ? ".wide" : "");
+function aspectRatio() {              // Perez's pane: strict 9:16 viewport.
+  return 16 / 9;                      // strict 9:16 pane + native fixed canvas
 }
 function paneRatio() {                // typing: screen ratio (PullOver takeover)
   const [sw, sh] = screenSize();
@@ -358,7 +190,7 @@ function frame9FromTyping(f) {        // saved 9:16 frame wins; else derive
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
 function frameForWidth(x, y, w) {
   const [sw, sh] = screenSize(), ratio = paneRatio();
-  w = Math.min(Math.max(Math.round(w), minPaneWidth()), sw, Math.round(sh / ratio));
+  w = Math.min(Math.max(Math.round(w), 160), sw, Math.round(sh / ratio));
   const h = Math.round(w * ratio);
   return [Math.round(Math.min(Math.max(x, 0), sw - w)),
           Math.round(Math.min(Math.max(y, 0), sh - h)), w, h];
@@ -366,7 +198,7 @@ function frameForWidth(x, y, w) {
 function storedFrame(bid) {
   if (readPref("remember") === false) return null;
   const all = safe("geometry read", () => JSON.parse(String(readPref("geometry") || "{}")));
-  const f = all && all[geometryKey(bid)];
+  const f = all && all[bid];
   if (!Array.isArray(f) || f.length !== 4 || f.some(n => !isFinite(n))) return null;
   return frameForWidth(f[0], f[1], f[2]);   // old free-resized frames get re-ratioed
 }
@@ -375,7 +207,7 @@ function saveFrame() {
   safe("geometry save", () => {
     const all = JSON.parse(String(readPref("geometry") || "{}")) || {};
     // Geometry memory is the normal 9:16 frame, never the typing shape.
-    all[geometryKey(openBid)] = frame
+    all[openBid] = frame
       .map(n => Math.round(n));
     storePref("geometry", JSON.stringify(all));
   });
@@ -386,11 +218,7 @@ function defaultFrame() {
   // Width setting is a cap: the height budget caps it too, ratio stays exact.
   const w = Math.min(sw * pct, sh * 0.86 / ratio);
   const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
-  // Landscape desktop / wide game: centred (native landscape margin 2,
-  // header 0 base geometry is centred); portrait keeps the 16% pose.
-  f[1] = (paneWide || overlayOrientation >= 3)
-    ? Math.round((sh - f[3]) / 2)
-    : Math.round(Math.min(sh * 0.16, sh - f[3]));
+  f[1] = Math.round(Math.min(sh * 0.16, sh - f[3]));
   return f;
 }
 
@@ -458,14 +286,8 @@ function canvasGeometry() {
   // keyboard width == canvas width. Long edge floored (native system
   // host: target.size.height = floor(height)).
   const shortEdge = Math.min(sw, sh);
-  const longEdge = Math.floor(shortEdge * 16 / 9);
-  // Native FP390 axes: host viewport is wide for a landscape game
-  // (714x402 here) while the server scene frame and display reference
-  // stay in natural portrait axes (402x714); interfaceOrientation
-  // carries the direction. Portrait app: all three are 402x714.
-  const canvasW = paneWide ? longEdge : shortEdge;
-  const canvasH = paneWide ? shortEdge : longEdge;
-  const sceneW2 = shortEdge, sceneH = longEdge;
+  const canvasW = ratio >= 1 ? shortEdge : Math.floor(shortEdge / ratio);
+  const canvasH = ratio >= 1 ? Math.floor(shortEdge * ratio) : shortEdge;
   // Native frame origin is (0,0) (FPNativeFrame, FP388FixedTarget x/y==0):
   // the derived display bounds and the scene frame share one coordinate
   // reference, which is what lets the system dock the keyboard to the
@@ -475,8 +297,8 @@ function canvasGeometry() {
   // as before the v0.5.9 width clamp. Clamping frame width to the screen
   // (402) while bounds stayed 414 shifted content left with a black bar on
   // the right (Perez photo). Frame [0,138,414,736] on device was fine.
-  return { sw, sh, canvasW, canvasH, sceneW: sceneW2, sceneH,
-           displayW: sceneW2, displayH: sceneH,
+  const sceneW = canvasW;
+  return { sw, sh, canvasW, canvasH, sceneW,
            sceneX: 0,
            sceneY: 0 };
 }
@@ -509,7 +331,7 @@ function keyboardGeometry() {
   // relayout toggle for QQ so it recomputes against the canvas.
   const lift = keyFrameH ? inputBottom - kbTop : 0;
   return { ...c, keyH: keyFrameH, k, kf, shift, lift, overlap, appLift, inputBottom, kbTop, kbBottom,
-           sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.sceneH] };
+           sceneFrame: [c.sceneX, c.sceneY, c.sceneW, c.canvasH] };
 }
 function sceneTargetFrame() { return keyboardGeometry().sceneFrame; }
 // Native referenceOriginal/referenceWritten: save the scene's original
@@ -532,11 +354,11 @@ function applyDisplayOverride(copy, current) {
   if (!source || !has(source, "copyWithOverrideBounds:") || typeof source.call !== "function") return;
   if (!origDisplay) origDisplay = original || source;
   const c = canvasGeometry();
-  const repl = quiet(() => source.call("copyWithOverrideBounds:", [0, 0, c.displayW, c.displayH]));
+  const repl = quiet(() => source.call("copyWithOverrideBounds:", [0, 0, c.canvasW, c.canvasH]));
   if (!repl) return;
   copy.call("setDisplayConfiguration:", repl);
   if (!displayOverrideLogged) { displayOverrideLogged = true;
-    log("FlankPane: display override bounds", c.displayW + "x" + c.displayH,
+    log("FlankPane: display override bounds", c.canvasW + "x" + c.canvasH,
         "(mainScreen-derived, native keyboard reference)"); }
 }
 function restoreDisplay(copy, final) {
@@ -575,7 +397,7 @@ function displayBoundsOk(settings) {
   const b = dc && has(dc, "bounds") ? quiet(() => dc.bounds()) : null;
   if (!Array.isArray(b)) return true; // unreadable: don't fight the system
   const c = canvasGeometry();
-  return Math.round(b[2]) === c.displayW && Math.round(b[3]) === c.displayH;
+  return Math.round(b[2]) === c.canvasW && Math.round(b[3]) === c.canvasH;
 }
 function settingsState(settings) {
   const reasons = has(settings, "deactivationReasons")
@@ -586,25 +408,13 @@ function settingsState(settings) {
     occluded: has(settings, "isOccluded") ? !!quiet(() => settings.isOccluded()) : null,
     reasons: isFinite(reasons) ? reasons : 0,
     frame: has(settings, "frame") ? quiet(() => settings.frame()) : null,
-    orientation: readOrientation(settings),
   };
-}
-function writeSceneOrientation(settings, value) {
-  // Only a wide (landscape-only) hosted app: write its direction while
-  // hosted, restore the base direction on handback (native FP388Write /
-  // restoreBase). Portrait apps' orientation is never touched.
-  if (!paneWide || !has(settings, "setInterfaceOrientation:")) return;
-  const d = value ? paneWide : paneBaseOrientation;
-  if (d >= 1 && d <= 4) settings.setInterfaceOrientation_(d);
 }
 function setForeground(scene, value, quietLog) {
   safe("setForeground", () => {
     const current = scene.settings();
-    const [pw, ph] = physicalSize();
-    // Handback frame is the natural portrait full screen even while the
-    // overlay root is rotated for a landscape desktop.
-    const target = value ? sceneTargetFrame()
-                         : [0, 0, Math.min(pw, ph), Math.max(pw, ph)];
+    const [sw, sh] = screenSize();
+    const target = value ? sceneTargetFrame() : [0, 0, sw, sh];
     const st = settingsState(current);
     const curFg = st.fg, curFrame = st.frame, curOccluded = st.occluded;
     const frameOk = !curFrame || target.every((n, i) => Math.round(curFrame[i]) === n);
@@ -612,8 +422,8 @@ function setForeground(scene, value, quietLog) {
     // native running state, else switcher-paused scenes look "ours".
     if (frameOk && (value
         ? curFg === true && !st.bg && !curOccluded && !st.reasons &&
-          displayBoundsOk(current) && (!paneWide || st.orientation === paneWide)
-        : curFg === false && (!paneWide || st.orientation === paneBaseOrientation))) return;
+          displayBoundsOk(current)
+        : curFg === false)) return;
     if (value && hosted && scene === hosted.scene && !quietLog)
       log("FlankPane: scene settings drifted (fg", curFg, "bg", st.bg,
           "reasons", st.reasons, "frame",
@@ -630,7 +440,6 @@ function setForeground(scene, value, quietLog) {
     // Never write backgrounded/occluded state ourselves -- the v0.6.2
     // true-background minimize did that and the phone rebooted (Perez).
     if (has(settings, "setFrame:")) settings.setFrame_(target);
-    writeSceneOrientation(settings, value);
     if (value) applyDisplayOverride(settings, current); else restoreDisplay(settings, true);
     updatingSettings = true;
     try { scene.call("updateSettings:withTransitionContext:", settings, null); }
@@ -654,7 +463,6 @@ function forceSceneRelayout(toggle) {
     if (has(settings, "setDeactivationReasons:")) settings.setDeactivationReasons_(0);
     const target = sceneTargetFrame();
     if (has(settings, "setFrame:")) settings.setFrame_(target);
-    writeSceneOrientation(settings, true);
     applyDisplayOverride(settings, current);
     updatingSettings = true;
     try {
@@ -808,17 +616,6 @@ function resetKeyboardState() {
 function host(bid, scene) {
   if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
   log("FlankPane: host begin", bid);
-  // Native FP388Plan runs once before the first settings submission,
-  // with the real scene/client evidence (open-time plan may only have
-  // had the declared orientations for a cold game).
-  const plan = planWide(bid, scene);
-  if (plan.wide !== paneWide || plan.base !== paneBaseOrientation) {
-    paneWide = plan.wide; paneBaseOrientation = plan.base;
-    frame = storedFrame(bid) || defaultFrame();
-    lastLayoutSig = ""; layout();
-    log("FlankPane: landscape replan at host", bid, "wide", paneWide,
-        "frame", frame.join(","));
-  }
   const forward = !(has(scene.settings(), "isForeground") && scene.settings().isForeground());
   // Native order (FPSceneAdapter): FPPrepareSystemHost creates the
   // presenter BEFORE the settings transaction, FPActivatePreparedPresenter
@@ -1157,24 +954,7 @@ function build() {
     .call("initWithWindowScene:role:debugName:", scene, null, "FlankPane");
   ui = { window: win, scene, target: cls(TARGET).alloc() };
   win.setHidden_(true);
-  const [pw, ph] = physicalSize();
-  win.setFrame_([0, 0, pw, ph]);
-  // Native FPWindow root view: logical bounds + quarter-turn rotation
-  // follows the foreground orientation; everything lives under it.
-  // Root must be a pass-through view, not a plain UIView: a full-screen
-  // clear UIView in the pass-through window swallows every touch that
-  // misses a subview (desktop paging dead, Perez) and, with its layer
-  // marked hitTestsAsOpaque=false, window-server picking can discard
-  // the whole subtree before UIKit sees it (native FPEdgeHandle note:
-  // mark ONLY the trigger layer). SBFTouchPassThroughView is the proven
-  // container (PullOver slider): only subviews hit, the rest falls
-  // through to the desktop/app. v1.6.19 also added root to ITSELF
-  // instead of the window; keep it on the window.
-  ui.root = quiet(() => cls("SBFTouchPassThroughView").alloc()
-    .initWithFrame_([0, 0, sw, sh])) ||
-    cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
-  ui.root.setBackgroundColor_(color("clearColor"));
-  win.addSubview_(ui.root);
+  win.setFrame_([0, 0, sw, sh]);
   win.setWindowLevel_(100);                        // native FPOverlay level: above apps,
                                                    // below CC/NC/CoverSheet (keyboard is its
                                                    // own window, fitted by layer scale)
@@ -1192,7 +972,7 @@ function build() {
   ui.pane.layer().setCornerRadius_(radius);
   applyNativeShadow();
   ui.pane.setHidden_(true);
-  ui.root.addSubview_(ui.pane);
+  win.addSubview_(ui.pane);
   // Native up/down areas (WindowGestureStyle 1, FPHostGestureAreas359
   // layoutWindowAreas): two 80x18 areas centred at the pane top/bottom.
   // Tap top or bottom = minimize (Perez: minimize is closing the pane;
@@ -1205,7 +985,7 @@ function build() {
   // changes paint.
   ui.areaTop = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
   ui.areaBottom = cls("UIView").alloc().initWithFrame_([0, 0, 80, 18]);
-  [ui.areaTop, ui.areaBottom].forEach(a => { a.setHidden_(true); ui.root.addSubview_(a); });
+  [ui.areaTop, ui.areaBottom].forEach(a => { a.setHidden_(true); win.addSubview_(a); });
   gesture("UITapGestureRecognizer", "fp-area-top", ui.areaTop);
   gesture("UITapGestureRecognizer", "fp-area-bottom", ui.areaBottom);
   gesture("UIPanGestureRecognizer", "fp-area-move", ui.areaTop);
@@ -1220,7 +1000,7 @@ function build() {
   ui.corners = [];
   for (let i = 0; i < 4; i++) {
     const c = cls("UIView").alloc().initWithFrame_([0, 0, 36, 36]);
-    c.setHidden_(true); ui.root.addSubview_(c); ui.corners.push(c);
+    c.setHidden_(true); win.addSubview_(c); ui.corners.push(c);
     const hold = gesture("UILongPressGestureRecognizer", "fp-corner-" + i, c);
     quiet(() => hold.setMinimumPressDuration_(0.35));
     quiet(() => hold.setAllowableMovement_(18));
@@ -1230,7 +1010,7 @@ function build() {
   ui.backdrop = cls("UIView").alloc().initWithFrame_([0, 0, sw, sh]);
   ui.backdrop.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.10));
   ui.backdrop.setHidden_(true);
-  ui.root.addSubview_(ui.backdrop);
+  win.addSubview_(ui.backdrop);
   ui.backdrop.setUserInteractionEnabled_(true);
   const backdropTap = gesture("UITapGestureRecognizer", "fp-backdrop", ui.backdrop);
   quiet(() => backdropTap.setCancelsTouchesInView_(false));
@@ -1240,7 +1020,7 @@ function build() {
   ui.sidebar.setClipsToBounds_(true);
   ui.sidebar.layer().setCornerRadius_(32);   // capsule, system liquid glass rail
   ui.sidebar.setHidden_(true);
-  ui.root.addSubview_(ui.sidebar);
+  win.addSubview_(ui.sidebar);
   // Settings panel (gear inside the four-grid app panel): same prefs
   // the jinsb settings page edits. No separate gear row on the rail.
   ui.settingsPanel = cls("UIView").alloc().initWithFrame_([0, 0, 280, 520]);
@@ -1248,14 +1028,14 @@ function build() {
   ui.settingsPanel.setClipsToBounds_(true);
   ui.settingsPanel.layer().setCornerRadius_(24);
   ui.settingsPanel.setHidden_(true);
-  ui.root.addSubview_(ui.settingsPanel);
+  win.addSubview_(ui.settingsPanel);
   // App panel (four-grid at rail bottom): search / recent / all apps grid.
   ui.appPanel = cls("UIView").alloc().initWithFrame_([0, 0, 320, 600]);
   ui.appPanel.setBackgroundColor_(color("systemBackgroundColor").colorWithAlphaComponent_(0.97));
   ui.appPanel.setClipsToBounds_(true);
   ui.appPanel.layer().setCornerRadius_(24);
   ui.appPanel.setHidden_(true);
-  ui.root.addSubview_(ui.appPanel);
+  win.addSubview_(ui.appPanel);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
   // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42;
@@ -1263,7 +1043,7 @@ function build() {
   // patch at the bottom-right and the swipe still lands.
   paintTrigger();
   ui.trigger.setClipsToBounds_(true);
-  ui.root.addSubview_(ui.trigger);
+  win.addSubview_(ui.trigger);
   // Trigger is swipe-in only (Perez): no tap and no long-press
   // hold-select on the strip. PullOver was only the smoothness
   // reference for the rail/highlight animation, not a new gesture.
@@ -1275,14 +1055,13 @@ function build() {
   ui.notifCapture.setBackgroundColor_(color("clearColor"));
   enableTransparentHit(ui.notifCapture);
   ui.notifCapture.setHidden_(true);
-  ui.root.addSubview_(ui.notifCapture);
+  win.addSubview_(ui.notifCapture);
   gesture("UIPanGestureRecognizer", "fp-notif-pull", ui.notifCapture);
   gesture("UITapGestureRecognizer", "fp-notif-tap", ui.notifCapture);
 
   layoutTrigger();
   win.setHidden_(!enabled || readPref("trigger") === false && !openBid);
   log("FlankPane: window built", sw + "x" + sh);
-  applyOrientation("build");
   return true;
 }
 function setChromeVisible(v) {
@@ -1295,11 +1074,11 @@ function setChromeVisible(v) {
 // reassert/open -- anywhere z-order can change.
 function raiseAreas() {
   if (!ui || !ui.areaTop) return;
-  ui.root.bringSubviewToFront_(ui.areaTop);
-  ui.root.bringSubviewToFront_(ui.areaBottom);
-  (ui.corners || []).forEach(c => ui.root.bringSubviewToFront_(c));
-  if (ui.trigger) ui.root.bringSubviewToFront_(ui.trigger);
-  if (ui.notifCapture) ui.root.bringSubviewToFront_(ui.notifCapture);
+  ui.window.bringSubviewToFront_(ui.areaTop);
+  ui.window.bringSubviewToFront_(ui.areaBottom);
+  (ui.corners || []).forEach(c => ui.window.bringSubviewToFront_(c));
+  if (ui.trigger) ui.window.bringSubviewToFront_(ui.trigger);
+  if (ui.notifCapture) ui.window.bringSubviewToFront_(ui.notifCapture);
 }
 // Native FPEnableTransparentLayerHitTesting: a fully clear layer still
 // participates in compositor hit testing when hitTestsAsOpaque is set --
@@ -1560,7 +1339,7 @@ function applySettingSideEffects(key) {
   }
   if ((key === "sidebarCount" || key === "apps") && sidebarShown) {
     showSidebar();                       // refresh rail, then panel back on top
-    ui.root.bringSubviewToFront_(ui.settingsPanel);
+    ui.window.bringSubviewToFront_(ui.settingsPanel);
   }
 }
 function adjustSetting(i, action) {
@@ -1583,9 +1362,8 @@ function adjustSetting(i, action) {
 function showSettingsPanel() {
   if (!build()) return;
   const wasShown = settingsShown;
-  const [sw, sh] = screenSize(), w = 280;
-  const rowH = sh < 500 ? 32 : 44;   // landscape desktop: fit the panel height
-  const h = Math.min(52 + SETTING_ROWS.length * rowH + 12, sh - 16);
+  const [sw, sh] = screenSize(), w = 280, rowH = 44;
+  const h = 52 + SETTING_ROWS.length * rowH + 12;
   each(ui.settingsPanel.subviews(), sub => sub.removeFromSuperview());
   ui.settingsPanel.addSubview_(settingLabel("FlankPane 设置", [16, 12, 180, 28], 18, 0));
   ui.settingsPanel.addSubview_(settingButton("关闭", [w - 68, 10, 52, 32], "fp-set-close"));
@@ -1604,7 +1382,7 @@ function showSettingsPanel() {
   });
   ui.settingsPanel.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.settingsPanel.setFrame_([Math.max(8, sw - 64 - 8 - w - 12), Math.round((sh - h) / 2), w, h]);
-  ui.root.bringSubviewToFront_(ui.settingsPanel);
+  ui.window.bringSubviewToFront_(ui.settingsPanel);
   ui.settingsPanel.setHidden_(false);
   ui.window.setHidden_(false);
   settingsShown = true;
@@ -1943,7 +1721,7 @@ function showAppPanel(query, inPlace) {
     Math.min(appPanelScrollY, Math.max(0, y + 16 - (h - 92))))]));
   ui.appPanel.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.appPanel.setFrame_([px, py, w, h]);
-  ui.root.bringSubviewToFront_(ui.appPanel);
+  ui.window.bringSubviewToFront_(ui.appPanel);
   ui.appPanel.setHidden_(false);
   ui.window.setHidden_(false);
   appPanelShown = true;
@@ -2011,49 +1789,6 @@ function toggleSidebar() { if (sidebarShown) hideSidebar(); else showSidebar(); 
 // blur at SidebarOpacity (0.4), 44pt icons at x=10 on 60pt rows, icon corner
 // 13 with a white .38 border, dim backdrop (0.10) tap-outside closes, no
 // auto-hide. Springs in from tucked +80 over .42s.
-// Sidebar liquid glass (Perez: only the opacity SETTING was deleted,
-// never the glass itself): UIGlassEffect clear + interactive, capsule
-// radius 32, alpha 1; systemMaterial blur fallback at native 0.4.
-// Tracked on ui.sidebarGlass so a reused rail can re-assert it --
-// a stale/missing effect view reads as "glass deleted" on device.
-function makeSidebarGlass(w, h) {
-  let blur = quiet(() => {
-    const ge = cls("UIGlassEffect");
-    if (!ge || !has(ge, "effectWithStyle:")) return null;
-    const effect = ge.call("effectWithStyle:", 1);
-    if (!effect) return null;
-    quiet(() => effect.setInteractive_(true));
-    return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
-  });
-  const liquid = !!blur;
-  if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
-    cls("UIBlurEffect").call("effectWithStyle:", 8)));
-  ui.sidebarGlass = blur || null;
-  ui.sidebarLiquid = liquid;
-  if (blur) {
-    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : 0.4);
-    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
-    blur.setUserInteractionEnabled_(false);
-    ui.sidebar.addSubview_(blur);
-    quiet(() => ui.sidebar.sendSubviewToBack_(blur));
-    ui.sidebar.setBackgroundColor_(color("clearColor"));
-    log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
-  } else {
-    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.75));
-  }
-  return blur;
-}
-function ensureSidebarGlass(w, h) {
-  const blur = ui.sidebarGlass;
-  if (!blur) { makeSidebarGlass(w, h); return; }
-  blur.setFrame_([0, 0, w, h]);
-  blur.setAlpha_(ui.sidebarLiquid ? 1 : 0.4);
-  blur.setClipsToBounds_(true);
-  blur.layer().setCornerRadius_(ui.sidebarLiquid ? 32 : 22);
-  blur.setUserInteractionEnabled_(false);
-  quiet(() => ui.sidebar.sendSubviewToBack_(blur));
-  ui.sidebar.setBackgroundColor_(color("clearColor"));
-}
 function showSidebar(inPlace) {
   if (!build()) return;
   const sections = sidebarSections(), bids = sections.bids;
@@ -2061,22 +1796,20 @@ function showSidebar(inPlace) {
   const sepExtra = (sections.recent.length && sections.fixed.length) ? 17 : 0;
   const [sw, sh] = screenSize(), w = 64;
   const visible = Math.min(bids.length, sections.visible || 8);
-  const h = Math.min(visible * 60 + 64 + sepExtra, sh - 16);   // icon area scrolls; landscape height caps the rail
+  const h = visible * 60 + 64 + sepExtra;   // icon area scrolls vertically above fixed four-grid row
   const contentH = bids.length * 60 + 10 + sepExtra;
   if (ui.sidebarScroll) sidebarScrollY = Number((quiet(() => ui.sidebarScroll.contentOffset()) || [0,0])[1]) || 0;
-  // No sidebar opacity setting: liquid glass is alpha 1 (Perez);
-  // non-liquid fallback keeps the native 0.4 material alpha.
+  const opacity = 0.4;   // liquid glass rail: no opacity setting (Perez), alpha fixed 1; 0.4 only for blur/black fallback
   sidebarDisabled = bids.map(bid => !!frontApp && bid === frontApp);
   const railX = sw - w - 8, railY = Math.round((sh - h) / 2);
   // Rebuilding the whole rail (glass, scroll, every row/icon/gesture
   // through the bridge) on every show hitched the first slide frames.
   // Content unchanged -> reuse the built rail and only animate.
   const railSig = [bids.join(","), sidebarDisabled.join(""), visible,
-                   sw, sh, sepExtra].join("|");
+                   opacity, sw, sh, sepExtra].join("|");
   const reuseRail = ui.sidebarSig === railSig && sidebarRows.length === bids.length &&
                     !!ui.sidebarScroll;
   if (reuseRail) {
-    ensureSidebarGlass(w, h);   // glass survives rail reuse (Perez)
     sidebarBids = bids; lastRailHighlight = -2;
     sidebarRows.forEach((row, i) => safe("rail reset", () => {
       row.setTransform_([1, 0, 0, 1, 0, 0]);
@@ -2089,8 +1822,31 @@ function showSidebar(inPlace) {
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
   lastRailHighlight = -2; railHighlightTracks = [];
-  ui.sidebarGlass = null;   // subviews were just cleared above
-  makeSidebarGlass(w, h);
+  // System Liquid Glass like App Library (UIGlassEffect clear style 1,
+  // interactive, capsule radius 32 = rail width/2): guarded probe, any
+  // failure falls back to systemMaterial blur. Alpha stays 1 (alpha < 1
+  // on an effect view forces an offscreen pass and dulls the material).
+  let blur = quiet(() => {
+    const ge = cls("UIGlassEffect");
+    if (!ge || !has(ge, "effectWithStyle:")) return null;
+    const effect = ge.call("effectWithStyle:", 1);   // clear, system App Library look
+    if (!effect) return null;
+    quiet(() => effect.setInteractive_(true));
+    return cls("UIVisualEffectView").alloc().call("initWithEffect:", effect);
+  });
+  const liquid = !!blur;
+  if (!blur) blur = quiet(() => cls("UIVisualEffectView").alloc().call("initWithEffect:",
+    cls("UIBlurEffect").call("effectWithStyle:", 8)));   // systemMaterial-ish fallback
+  if (blur) {
+    blur.setFrame_([0, 0, w, h]); blur.setAlpha_(liquid ? 1 : opacity);
+    blur.setClipsToBounds_(true); blur.layer().setCornerRadius_(liquid ? 32 : 22);
+    blur.setUserInteractionEnabled_(false);
+    ui.sidebar.addSubview_(blur);
+    ui.sidebar.setBackgroundColor_(color("clearColor"));
+    log("FlankPane: sidebar material", liquid ? "liquid glass clear capsule (UIGlassEffect style 1)" : "blur fallback");
+  } else {
+    ui.sidebar.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(opacity + 0.35));
+  }
   const railScroll = cls("UIScrollView").alloc().initWithFrame_([0, 0, w, h - 60]);
   quiet(() => railScroll.setShowsVerticalScrollIndicator_(false));
   quiet(() => railScroll.setAlwaysBounceVertical_(true));
@@ -2174,9 +1930,9 @@ function showSidebar(inPlace) {
   ui.backdrop.setTransform_([1, 0, 0, 1, 0, 0]);
   ui.backdrop.setFrame_([0, 0, sw, sh]);
   ui.backdrop.setUserInteractionEnabled_(true);
-  ui.root.bringSubviewToFront_(ui.backdrop);
-  ui.root.bringSubviewToFront_(ui.sidebar);
-  if (appPanelShown) ui.root.bringSubviewToFront_(ui.appPanel);
+  ui.window.bringSubviewToFront_(ui.backdrop);
+  ui.window.bringSubviewToFront_(ui.sidebar);
+  if (appPanelShown) ui.window.bringSubviewToFront_(ui.appPanel);
   ui.backdrop.setHidden_(false);
   ui.sidebar.setHidden_(false);
   ui.window.setHidden_(false);
@@ -2210,9 +1966,9 @@ function showSidebar(inPlace) {
     ui.sidebar.setAlpha_(1);
     ui.backdrop.setFrame_([0, 0, sw, sh]);
     ui.backdrop.setAlpha_(1);
-    ui.root.bringSubviewToFront_(ui.backdrop);
-    ui.root.bringSubviewToFront_(ui.sidebar);
-    if (appPanelShown) ui.root.bringSubviewToFront_(ui.appPanel);
+    ui.window.bringSubviewToFront_(ui.backdrop);
+    ui.window.bringSubviewToFront_(ui.sidebar);
+    if (appPanelShown) ui.window.bringSubviewToFront_(ui.appPanel);
     log("FlankPane: sidebar settled x", railX, "right margin 8");
   } });
   log("FlankPane: sidebar shown recent", sections.recent.join(",") || "-",
@@ -2301,9 +2057,7 @@ function openPane(bid, originRect) {
   paneOrigin = rect ? { bid, rect: rect.slice() } : null;
   const switching = !!hosted;
   if (switching) log("FlankPane: switching from", openBid, "to", bid, "-- tearing down first");
-  const plan = planWide(bid, sceneOf(bid));
   closePane();                                   // one pane at a time
-  paneWide = plan.wide; paneBaseOrientation = plan.base;
   openBid = bid;
   frame = storedFrame(bid) || defaultFrame();
   safe("save recent", () => {
@@ -2318,7 +2072,7 @@ function openPane(bid, originRect) {
   setChromeVisible(true);
   animatePaneIn();
   ui.window.setHidden_(false);
-  ui.root.bringSubviewToFront_(ui.pane);
+  ui.window.bringSubviewToFront_(ui.pane);
   raiseAreas();
   pendingBid = bid;
   log("FlankPane: opening", bid);
@@ -2368,7 +2122,7 @@ function onPan(g, kind) {
     // cancelling a drag that opened the rail dismisses it again.
     if (state === 1) { triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 }; return; }
     if (!triggerDrag) triggerDrag = { opened: false, wasShown: sidebarShown, hit: -1 };
-    const t = quiet(() => g.translationInView_(ui.root)) || [0, 0];
+    const t = quiet(() => g.translationInView_(ui.window)) || [0, 0];
     if (Math.abs(t[0]) > 12 || Math.abs(t[1]) > 12) triggerDrag.moved = true;
     if (state >= 4) {
       if (triggerDrag.opened && !triggerDrag.wasShown) hideSidebar();
@@ -2378,7 +2132,7 @@ function onPan(g, kind) {
       triggerDrag.opened = true; showSidebar();
     }
     if (sidebarShown) {
-      const point = quiet(() => g.locationInView_(ui.root));
+      const point = quiet(() => g.locationInView_(ui.window));
       triggerDrag.hit = highlightSidebarAt(point);
     }
     if (state === 3) {
@@ -2393,7 +2147,7 @@ function onPan(g, kind) {
   const isCorner = kind.indexOf("fp-corner-") === 0;
   const isHold = kind.indexOf("-hold") > 0 || isCorner;
   if (state === 1) {
-    const start = quiet(() => g.locationInView_(ui.root)) || null;
+    const start = quiet(() => g.locationInView_(ui.window)) || null;
     drag = { kind, f: frame.slice(), start };
     if (isCorner) {                    // native resizeCenter/startDistance
       const lift = keyboardGeometry().lift;
@@ -2409,9 +2163,9 @@ function onPan(g, kind) {
   }
   if (!drag || drag.kind !== kind) return;
   const [sw, sh] = screenSize(), f = drag.f;
-  let t = quiet(() => g.translationInView_(ui.root));
+  let t = quiet(() => g.translationInView_(ui.window));
   if (isHold) {                        // long-press: derive delta from location
-    const loc = quiet(() => g.locationInView_(ui.root));
+    const loc = quiet(() => g.locationInView_(ui.window));
     t = (loc && drag.start) ? [loc[0] - drag.start[0], loc[1] - drag.start[1]] : [0, 0];
   }
   if (!t) t = [0, 0];
@@ -2422,15 +2176,15 @@ function onPan(g, kind) {
     // Pinch an up/down area: centre-anchored resize, aspect locked.
     const ratio = paneRatio(), cx = f[0] + f[2] / 2, cy = f[1] + f[3] / 2;
     const scale = Number(quiet(() => g.scale())) || 1;
-    const w = Math.round(Math.min(Math.max(f[2] * scale, minPaneWidth()), sw, sh / ratio));
+    const w = Math.round(Math.min(Math.max(f[2] * scale, 160), sw, sh / ratio));
     frame = frameForWidth(cx - w / 2, cy - w * ratio / 2, w);
   } else if (isCorner) {
     // Native moveWindow: resizing: factor = distance/startDistance,
     // scale clamped .35..viewport limit, centre anchored, 9:16 kept.
-    const ratio = paneRatio(), loc = quiet(() => g.locationInView_(ui.root));
+    const ratio = paneRatio(), loc = quiet(() => g.locationInView_(ui.window));
     const distance = loc ? Math.hypot(loc[0] - drag.center[0], loc[1] - drag.center[1]) : drag.startDistance;
     const maxW = Math.min(sw, Math.round(sh / ratio));
-    const w = Math.round(Math.min(Math.max(f[2] * distance / drag.startDistance, minPaneWidth()), maxW));
+    const w = Math.round(Math.min(Math.max(f[2] * distance / drag.startDistance, 160), maxW));
     const h = Math.round(w * ratio);
     frame = [Math.round(Math.min(Math.max(drag.center[0] - w / 2, 0), sw - w)),
              Math.round(Math.min(Math.max(drag.center[1] - h / 2 + drag.lift, 0), sh - h)), w, h];
@@ -2438,7 +2192,7 @@ function onPan(g, kind) {
     const ratio = paneRatio();
     const dw = Math.abs(t[0]) >= Math.abs(t[1]) / ratio ? t[0] : t[1] / ratio;
     const maxW = Math.min(sw - f[0], (sh - f[1]) / ratio);
-    const w = Math.round(Math.min(Math.max(f[2] + dw, Math.min(minPaneWidth(), maxW)), maxW));
+    const w = Math.round(Math.min(Math.max(f[2] + dw, Math.min(160, maxW)), maxW));
     frame = [f[0], f[1], w, Math.round(w * ratio)];
   }
   layout();
@@ -2503,7 +2257,6 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 // re-shows our window/pane if anything hid them while a pane is open.
 if (typeof every === "function") every(3, () => {
   try {
-    if (ui && enabled) applyOrientation("keep-alive");
     if (ui && enabled && openBid && !paneClosing) {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
@@ -2541,8 +2294,6 @@ hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
   try {
     frontApp = (display && has(display, "bundleIdentifier"))
       ? quiet(() => display.bundleIdentifier()) : null;
-    after(0.1, () => applyOrientation("front-change"));
-    after(0.6, () => applyOrientation("front-change-settled"));
     if (hosted && frontApp !== hosted.bid) {
       after(0.4, () => reassert("front-change"));
       after(1.2, () => reassert("front-change-settled"));
@@ -2574,7 +2325,7 @@ function interceptSettings(self, settings) {
   // fg+frame alone is not ours: switcher/app-switch pauses via
   // backgrounded/deactivationReasons while keeping fg and frame.
   if (curFg === true && frameOk && !curOccluded && !st.bg && !st.reasons &&
-      displayBoundsOk(settings) && (!paneWide || st.orientation === paneWide))
+      displayBoundsOk(settings))
     return null; // ours, native running state + written reference
   const copy = quiet(() => settings.mutableCopy());
   if (!copy) return null;
@@ -2587,7 +2338,6 @@ function interceptSettings(self, settings) {
     if (has(copy, "setOccluded:")) copy.setOccluded_(false);
     if (has(copy, "setDeactivationReasons:")) copy.setDeactivationReasons_(0);
     if (has(copy, "setFrame:")) copy.setFrame_(target);
-    writeSceneOrientation(copy, true);
     applyDisplayOverride(copy, settings);
   } catch (e) { log("FlankPane intercept settings failed, passing original:", String(e)); return null; }
   interceptCount++;
@@ -2615,7 +2365,6 @@ function onSceneSettings(self, orig, settings, context, completion) {
   try {
     if (hosted && !updatingSettings && isHostedScene(self))
       reassertSoon("scene-settings");
-    else if (!updatingSettings) scheduleOrientationSync();
   } catch (e) { log("FlankPane scene-settings:", String(e)); }
   return r;
 }
@@ -2625,16 +2374,6 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
 hook("FBScene", "updateSettings:withTransitionContext:",
      (self, orig, settings, context) =>
        onSceneSettings(self, orig, settings, context));
-// Native FPInstallOrientationHook: SBMainWorkspace orientation change,
-// orig first, then re-read the committed frontmost direction.
-hook("SBMainWorkspace",
-     "noteInterfaceOrientationChanged:duration:updateMirroredDisplays:force:logMessage:",
-     (self, orig, direction, duration, mirrored, force, message) => {
-       const r = orig(direction, duration, mirrored, force, message);
-       try { after(0.1, () => applyOrientation("workspace-orientation")); }
-       catch (e) { log("FlankPane orientation hook:", String(e)); }
-       return r;
-     });
 
 // ---- notification banner pull-down (native NotificationPullFloat) ----
 // Native FPNotificationFloat: the system owns the banner and its gestures;
@@ -2760,7 +2499,7 @@ function showNotifCapture(view, reassert) {
   ui.notifCapture.setHidden_(false); notifCaptureShown = true;
   ui.window.setHidden_(false);
   ui.window.setWindowLevel_(2500);      // above the banner window, only while up
-  ui.root.bringSubviewToFront_(ui.notifCapture);
+  ui.window.bringSubviewToFront_(ui.notifCapture);
   ++notifCaptureToken;
   // No timeout (v0.7.5): strip stays until the banner disappears (disappear
   // hook removes it) or the pull commits.
@@ -3418,4 +3157,4 @@ after(1, () => { if (enabled) safe("build", build); });
 
 log("FlankPane", VERSION, "loaded on", device.model, "iOS", device.system,
     "(" + MODE + " mode: trigger, sidebar, drag/resize/minimize, presenter hosting, " +
-    "keyboard independent scene (PullOver present-first exact window), 9:16 pane, landscape desktop follow + landscape-only game 16:9 wide, keyboard normal full-width bottom, chat flush kbTop, layout-switch frozen" + ")");
+    "keyboard independent scene (PullOver present-first exact window), 9:16 always, keyboard normal full-width bottom, chat flush kbTop, layout-switch frozen" + ")");
