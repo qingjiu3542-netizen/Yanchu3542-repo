@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.0";
+const VERSION = "1.3.1";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -74,7 +74,8 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
 let keyDownToken = 0, lastIgnoredKeyH = 0; // layout-switch freeze only (on 0.7.9 baseline)
-let keyboardFull = false, frame9 = null, kbShapeToken = 0; // typing: full-screen canvas/pane ratio; frame9 = saved 9:16 frame
+let keyboardFull = false, frame9 = null, kbShapeToken = 0; // typing: literal full-screen pane; frame9 = saved 9:16 frame
+let exactKeyWin = null;               // didPresent exact independent keyboard window (down check)
 let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
 let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
@@ -116,13 +117,15 @@ function paneRatio() {                // typing: screen ratio (PullOver takeover
   const [sw, sh] = screenSize();
   return keyboardFull ? sh / sw : aspectRatio();
 }
-function typingFrame(f) {             // same width/centre, screen-ratio height
-  const [sw, sh] = screenSize(), h = Math.round(f[2] * sh / sw);
-  return [f[0], Math.round(Math.min(Math.max(f[1] + f[3] / 2 - h / 2, 0), sh - h)), f[2], h];
+function typingFrame(f) {             // Perez: typing = literal full screen
+  const [sw, sh] = screenSize();      // v1.3.0 kept pane width (screen ratio
+  return [0, 0, sw, sh];              // only) -- "没有变全屏" on device.
 }
-function frame9FromTyping(f) {        // 9:16 frame sharing typing width/centre
-  const h = Math.round(f[2] * aspectRatio());
-  return frameForWidth(f[0], f[1] + f[3] / 2 - h / 2, f[2]);
+function frame9FromTyping(f) {        // saved 9:16 frame wins; else derive
+  if (frame9) return frame9.slice();
+  const [sw, sh] = screenSize();
+  const w = Math.min(f[2], sw, Math.round(sh * 0.86 / aspectRatio()));
+  return frameForWidth((sw - w) / 2, sh * 0.16, w);
 }
 // Width is authoritative: height is always w * ratio, never truncated, so the
 // canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
@@ -145,7 +148,7 @@ function saveFrame() {
   safe("geometry save", () => {
     const all = JSON.parse(String(pref("geometry") || "{}")) || {};
     // Geometry memory is the normal 9:16 frame, never the typing shape.
-    all[openBid] = (keyboardFull ? frame9FromTyping(frame) : frame)
+    all[openBid] = (keyboardFull ? (frame9 || frame9FromTyping(frame)) : frame)
       .map(n => Math.round(n));
     if (typeof setPref === "function") setPref("geometry", JSON.stringify(all));
   });
@@ -436,6 +439,24 @@ function unfitKeyboard() {
     () => layer.call("removeAnimationForKey:", "flankpane." + path)));
   log("FlankPane: keyboard unfitted");
 }
+function exactKeyboardVisible() {
+  // Only the EXACT window from didPresent counts. v1.2.1's false restore
+  // came from inputUISceneController.hostingWindow() lookup going stale
+  // while the keyboard was still on screen; the exact window's own
+  // hidden/alpha/frame state is the dismissal signal for present-only
+  // apps that never send switcher/arbiter down.
+  const win = exactKeyWin;
+  if (!win) return null;              // unknown, not "gone"
+  const hidden = has(win, "isHidden") ? quiet(() => win.isHidden())
+    : has(win, "hidden") ? quiet(() => win.hidden()) : null;
+  if (hidden === true) return false;
+  const alpha = has(win, "alpha") ? Number(quiet(() => win.alpha())) : NaN;
+  if (isFinite(alpha) && alpha <= 0.01) return false;
+  const f = parseFrame(quiet(() => win.frame()));
+  const [, sh] = screenSize();
+  if (f && f[3] > 0 && f[1] >= sh - 1) return false;   // slid off bottom
+  return true;
+}
 function lockKeyboard() {
   if (!hosted || hosted.keyboard) return;
   const target = focusTarget(hosted.scene);
@@ -472,7 +493,7 @@ function resetKeyboardState() {
   keyDownToken++; lastIgnoredKeyH = 0;
   if (keyboardFull && frame9) frame = frame9;
   keyboardFull = false; frame9 = null; kbShapeToken++;
-  keyFrameH = 0; keyEstimated = false; keyTop = null;
+  keyFrameH = 0; keyEstimated = false; keyTop = null; exactKeyWin = null;
 }
 function host(bid, scene) {
   if (hosted) { log("FlankPane: host skipped, already hosting", hosted.bid); return false; }
@@ -1098,7 +1119,7 @@ function onPan(g, kind) {
   layout();
   if (state >= 3) {
     drag = null;
-    if (keyboardFull) frame9 = frame9FromTyping(frame); // drag/resize while typing
+    // typing frame is full screen: drag/resize must not overwrite frame9
     saveFrame();
     reassert(kind === "fp-area-pinch" || kind === "fp-resize" ? "resize-end" : "drag-end");
   }
@@ -1137,7 +1158,17 @@ if (typeof every === "function") every(3, () => {
       ui.window.setHidden_(false); ui.pane.setHidden_(false); setChromeVisible(true);
     }
     reassert("keep-alive");
-    // Deliberately NO keyboard down inference here. Device v1.2.1: the
+    // Present-only apps may never send a down event: if the EXACT
+    // keyboard window (didPresent) is hidden/off-screen at a keep-alive
+    // tick while we are in typing shape, that is a dismissal -- restore
+    // 9:16. Lookup-stale inference stays banned (v1.2.1).
+    if (hosted && keyboardFull && lastKeyUp === true &&
+        exactKeyboardVisible() === false) {
+      log("FlankPane: keyboard exact window hidden -> down (restore 9:16)");
+      const [, sh2] = screenSize();
+      keyboardAt("exact-window", false, [0, sh2, screenSize()[0], 0]);
+    }
+    // Deliberately NO keyboard down inference from window LOOKUP here. Device v1.2.1: the
     // keyboard first came up correctly (input bar exposed), then a few
     // seconds later keep-alive saw the keyboard window reference gone /
     // hidden / off-frame and restored shift 127->0 while the keyboard
@@ -1762,10 +1793,25 @@ function keyboardAt(source, up, rawFrame, timing, keyWin) {
   // hide is 0,874,402,0). Ignore it outright: neither a zero frame nor a
   // missing keyboard-window reference proves dismissal. Only a real down
   // event below may restore the 9:16 shape.
-  if (hosted && !up && lastKeyUp === true && (!f || (f[2] <= 0 && f[3] <= 0))) {
-    keyDownToken++;
+  if (hosted && !up && lastKeyUp === true && (!f || (f[2] <= 0 && f[3] <= 0)) &&
+      source !== "arbiter") {
+    // Layout-switch artefact (switcher) vs real dismissal with a zero
+    // frame (present-only apps / arbiter-less downs): v1.3.0 ignored it
+    // forever, so 收起不变回来. Wait out the switch, then check the
+    // EXACT keyboard window; any up in between cancels (keyDownToken).
+    const token = ++keyDownToken;
     log("FlankPane: keyboard zero-frame down from", source,
-        "ignored (only a real down restores 9:16)");
+        "pending exact-window check");
+    after(0.7, () => {
+      if (token !== keyDownToken || !hosted || lastKeyUp !== true) return;
+      if (exactKeyboardVisible() === true) {
+        log("FlankPane: keyboard zero-frame down but exact window visible, keeping typing shape");
+        return;
+      }
+      log("FlankPane: keyboard zero-frame down confirmed -> restore 9:16");
+      const [sw2, sh2] = screenSize();
+      keyboardAt("zero-down-check", false, [0, sh2, sw2, 0]);
+    });
     return;
   }
   if (hosted && lastKeyUp === !!up &&
@@ -1827,7 +1873,7 @@ hook("SBFluidSwitcherViewController", "_handleKeyboardFrameWillChange:", (self, 
       curve: Number(quiet(() => note.call("valueForKeyPath:",
         "userInfo.UIKeyboardAnimationCurveUserInfoKey"))) || 7 };
     if (f) { const [, sh] = screenSize();
-      keyboardAt("switcher", f[1] < sh - 100 && f[1] + f[3] >= sh - 1, f, timing); }
+      keyboardAt("switcher", f[3] > 100 && f[1] < sh - 20, f, timing); }
     else log("FlankPane: keyboard switcher event, unparsed frame", String(value));
   } catch (e) { log("FlankPane keyboard switcher:", String(e)); }
   orig();
@@ -1841,6 +1887,7 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
          // inputUISceneController.hostingWindow() may still be stale/null.
          const keyWin = presenter && has(presenter, "hostingWindowForScene:")
            ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null;
+         if (keyWin) exactKeyWin = keyWin;
          if (hosted) log("FlankPane: independent keyboard scene presented, window",
                          keyWin ? "exact" : "unknown (fallback lookup)");
          if (hosted && lastKeyUp !== true) {
@@ -1859,6 +1906,24 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
                up: keyTop !== null, keyH: keyFrameH }, true);
        } catch (e) { log("FlankPane keyboard present:", String(e)); }
      });
+
+// Independent keyboard scene dismissal: the down signal present-only
+// apps actually produce. Hook variants guarded -- missing ones are
+// skipped by jinsb, present ones restore 9:16 immediately.
+for (const sel of ["scenePresenter:didDismissScene:",
+                   "scenePresenter:willDismissScene:",
+                   "scenePresenter:didDismissSceneWithTransitionContext:"]) {
+  hook("SBInputUISceneController", sel, (self, orig, presenter, scene) => {
+    try {
+      if (hosted && lastKeyUp === true) {
+        log("FlankPane: keyboard scene dismissed (" + sel + ") -> restore 9:16");
+        const [sw2, sh2] = screenSize();
+        keyboardAt("dismiss", false, [0, sh2, sw2, 0]);
+      }
+    } catch (e) { log("FlankPane keyboard dismiss:", String(e)); }
+    orig(presenter, scene);
+  });
+}
 
 // ---- long-press an icon -> 用浮窗打开 ----
 hook("SBIconView", "applicationShortcutItems", (self, orig) => {
