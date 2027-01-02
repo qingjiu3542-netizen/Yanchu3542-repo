@@ -24,7 +24,7 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.6.2";
+const VERSION = "0.6.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -156,14 +156,15 @@ const focusTarget = scene => quiet(() => cls("SBKeyboardFocusTarget").call("targ
 // per state change while the app scrolls/lifts only its input.
 //
 // JS combines both: fixed canvas (414x736 at 9:16), view scale
-// k = paneW/canvasW, keyboard layer fitted at the same scale kf = k,
-// bottom-flush with the pane (Perez: back to 414).
+// k = paneW/canvasW; keyboard layer fitted at kf = paneW/sw so it spans
+// the full pane width (kf=k left side gaps: 273<281 on device), bottom-flush.
 // The scene frame is bottom-aligned with the screen (sceneY = sh-canvasH,
 // sceneX clamped >= 0), so the keyboard frame the app receives overlaps
 // the canvas by the full keyH:
 //   overlap = canvasH - ((sh-keyH) - sceneY) = keyH
 // The app lifts its input keyH canvas points = keyH*k on screen and the
-// displayed keyboard is keyH*kf tall with kf == k, so shift = 0 and the
+// displayed keyboard is keyH*kf tall; shift = keyH*(kf-k) (~16pt device)
+// balances the difference so
 // input sits flush above the keyboard; scene frame never changes for
 // the keyboard (no relayout, no flash). Repeated up/down
 // events are dropped by the state check in keyboardAt, mirroring native
@@ -188,7 +189,7 @@ function canvasGeometry() {
 function keyboardGeometry() {
   const c = canvasGeometry();
   const k = frame ? frame[2] / c.canvasW : 1;
-  const kf = k;   // keyboard back to 414: same scale as canvas, shift = 0
+  const kf = frame ? frame[2] / c.sw : 1;  // kb spans pane width; canvas stays 414
   const overlap = Math.min(keyFrameH,
     Math.max(0, c.canvasH - ((c.sh - keyFrameH) - c.sceneY)));
   const shift = keyFrameH * (kf - k);       // balances lift vs keyboard height
@@ -284,7 +285,7 @@ function fitKeyboard(win, sync) {
   const [sw, sh] = screenSize();
   let wf = quiet(() => win.frame());
   if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
-  const k = keyboardGeometry().kf;  // keyboard 414: kf = k = paneW/414
+  const k = keyboardGeometry().kf;  // kf = paneW/sw: keyboard fills pane width
   const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
   const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
   const layer = quiet(() => win.layer());
@@ -626,7 +627,7 @@ function layout() {
     hosted.view.setBounds_([0, 0, geo.canvasW, geo.canvasH]);
     // Fixed canvas + minimal shift: app lifts input, shift balances (above).
     if (geo.keyH !== lastAvoid) { lastAvoid = geo.keyH;
-      if (geo.keyH) log("FlankPane: keyboard avoid shift", Math.round(geo.shift),
+      if (geo.keyH) log("FlankPane: keyboard avoid", hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
           "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
           "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
           "kbW", Math.round(geo.sw * geo.kf),
@@ -1029,6 +1030,8 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
 // shapes the pump may hand back (array, {x,y,width,height}, NSValue, origin/size).
 function parseFrame(v) {
   if (!v) return null;
+  if (typeof v === "string") { const n = v.match(/-?\d+(\.\d+)?/g);
+    return n && n.length >= 4 ? n.slice(0, 4).map(Number) : null; }
   if (Array.isArray(v) && v.length >= 4) return v.map(Number);
   if (typeof v.CGRectValue === "function" || has(v, "CGRectValue")) { const f = quiet(() => v.CGRectValue()); if (f) return parseFrame(f); }
   if (typeof v === "object") {
@@ -1047,7 +1050,7 @@ function logAvoid() {
   const geo = keyboardGeometry();
   if (geo.keyH === lastAvoid) return;
   lastAvoid = geo.keyH;
-  if (geo.keyH) log("FlankPane: keyboard avoid shift", Math.round(geo.shift),
+  if (geo.keyH) log("FlankPane: keyboard avoid", hosted ? hosted.bid : "?", "shift", Math.round(geo.shift),
       "keyH", Math.round(geo.keyH), "overlap", Math.round(geo.overlap),
       "scale", geo.k.toFixed(3), "kf", geo.kf.toFixed(3),
       "kbW", Math.round(geo.sw * geo.kf),
@@ -1073,7 +1076,14 @@ function keyboardAt(source, up, rawFrame, timing) {
     else { keyboardHidePending = true; keyboardShowPending = false; }
   }
   if (hosted && !minimizedBid && lastKeyUp === !!up &&
-      (!up || Math.abs(keyH - lastKeyH) < 20)) return;
+      (!up || Math.abs(keyH - lastKeyH) < 20)) {
+    // Duplicate event: don't log/restart, but still re-apply fit+shift --
+    // some apps only avoid once their input is up, and a swallowed repeat
+    // left their chat box covered (WeChat avoided, others didn't).
+    if (up) { keyFrameH = keyH; if (!hosted.keyboard) lockKeyboard();
+              fitKeyboard(null, { up: true, keyH }); applyKeyboardShift(); }
+    return;
+  }
   log("FlankPane: keyboard", up ? "up" : "down", "from", source,
       "frame", f ? f.map(n => Math.round(n)).join(",") : String(rawFrame),
       "sync", lastKeyTiming.duration.toFixed(2) + "s");
