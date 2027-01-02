@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.5.7";
+const VERSION = "1.5.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -951,6 +951,14 @@ function build() {
   ui.sidebar.layer().setCornerRadius_(32);   // capsule, system liquid glass rail
   ui.sidebar.setHidden_(true);
   win.addSubview_(ui.sidebar);
+  // In-sidebar settings panel (gear at rail bottom): same prefs the
+  // jinsb settings page edits, adjustable without leaving the sidebar.
+  ui.settingsPanel = cls("UIView").alloc().initWithFrame_([0, 0, 280, 520]);
+  ui.settingsPanel.setBackgroundColor_(color("systemBackgroundColor").colorWithAlphaComponent_(0.96));
+  ui.settingsPanel.setClipsToBounds_(true);
+  ui.settingsPanel.layer().setCornerRadius_(24);
+  ui.settingsPanel.setHidden_(true);
+  win.addSubview_(ui.settingsPanel);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
   // Native FPEdgeHandle: DebugTriggerArea pref paints it systemBlue 0.42
@@ -1131,7 +1139,112 @@ function sidebarApps() {
     .filter(bid => bid && bid !== frontApp).slice(0, count);
   return list.slice(0, 8);
 }
+
+// ---- in-sidebar settings (gear) ----
+const SETTING_ROWS = [
+  { key: "width", title: "浮窗宽度", kind: "num", min: 40, max: 98, step: 2, def: 92, unit: "%" },
+  { key: "cornerRadius", title: "浮窗圆角", kind: "num", min: 0, max: 60, step: 2, def: 32, unit: "" },
+  { key: "triggerLength", title: "触发条长度", kind: "num", min: 40, max: 160, step: 4, def: 76, unit: "" },
+  { key: "triggerThickness", title: "触发条厚度", kind: "num", min: 6, max: 24, step: 1, def: 12, unit: "" },
+  { key: "sidebarCount", title: "侧栏应用数", kind: "num", min: 1, max: 8, step: 1, def: 8, unit: "" },
+  { key: "sidebarOpacity", title: "侧栏透明度", kind: "num", min: 0.1, max: 1, step: 0.05, def: 0.4, unit: "", pct: true },
+  { key: "remember", title: "记住窗口位置", kind: "toggle", def: true },
+  { key: "notificationPull", title: "通知下拉浮窗", kind: "toggle", def: true },
+  { key: "debugTriggerArea", title: "调试触发区", kind: "toggle", def: false },
+  { key: "debugWindowGestureAreas", title: "调试上下区域", kind: "toggle", def: false },
+  { key: "apps", title: "固定应用", kind: "clear" },
+];
+let settingsShown = false;
+function settingLabel(text, frame, size, align) {
+  const l = cls("UILabel").alloc().initWithFrame_(frame);
+  l.setText_(text);
+  quiet(() => l.setFont_(cls("UIFont").call("systemFontOfSize:", size || 15)));
+  quiet(() => l.setTextColor_(color("labelColor")));
+  if (align !== undefined) quiet(() => l.setTextAlignment_(align));
+  l.setUserInteractionEnabled_(false);
+  return l;
+}
+function settingButton(text, frame, name) {
+  const b = cls("UIView").alloc().initWithFrame_(frame);
+  b.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.22));
+  b.layer().setCornerRadius_(10);
+  b.setClipsToBounds_(true);
+  b.addSubview_(settingLabel(text, [0, 2, frame[2], frame[3] - 4], 16, 1));
+  gesture("UITapGestureRecognizer", name, b);
+  return b;
+}
+function settingValue(row) {
+  const v = pref(row.key);
+  if (row.kind === "toggle") return (v === undefined ? row.def : !!v) ? "开" : "关";
+  if (row.kind === "clear") return pinnedApps().length + " 个";
+  const n = Number(v) || row.def;
+  return (row.pct ? Math.round(n * 100) + "%" : Math.round(n) + row.unit);
+}
+function applySettingSideEffects(key) {
+  if (key === "triggerLength" || key === "triggerThickness") layoutTrigger();
+  if (key === "debugTriggerArea") paintTrigger();
+  if (key === "debugWindowGestureAreas") paintAreas();
+  if (key === "cornerRadius" && ui.pane) {
+    const r = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
+    ui.pane.layer().setCornerRadius_(r);
+    if (ui.launchCover) ui.launchCover.layer().setCornerRadius_(r);
+  }
+  if ((key === "sidebarCount" || key === "sidebarOpacity" || key === "apps") && sidebarShown) {
+    showSidebar();                       // refresh rail, then panel back on top
+    ui.window.bringSubviewToFront_(ui.settingsPanel);
+  }
+}
+function adjustSetting(i, action) {
+  const row = SETTING_ROWS[i];
+  if (!row || typeof setPref !== "function") return;
+  if (row.kind === "toggle") {
+    const cur = pref(row.key) === undefined ? row.def : !!pref(row.key);
+    setPref(row.key, !cur);
+  } else if (row.kind === "clear") setPref("apps", "");
+  else {
+    const cur = Number(pref(row.key)) || row.def;
+    const next = Math.min(row.max, Math.max(row.min,
+      Math.round((cur + (action === "plus" ? row.step : -row.step)) * 100) / 100));
+    setPref(row.key, next);
+  }
+  log("FlankPane: settings", row.key, settingValue(row), "(sidebar gear panel)");
+  applySettingSideEffects(row.key);
+  if (settingsShown) showSettingsPanel();
+}
+function showSettingsPanel() {
+  if (!build()) return;
+  const [sw, sh] = screenSize(), w = 280, rowH = 44;
+  const h = 52 + SETTING_ROWS.length * rowH + 12;
+  each(ui.settingsPanel.subviews(), sub => sub.removeFromSuperview());
+  ui.settingsPanel.addSubview_(settingLabel("FlankPane 设置", [16, 12, 180, 28], 18, 0));
+  ui.settingsPanel.addSubview_(settingButton("关闭", [w - 68, 10, 52, 32], "fp-set-close"));
+  SETTING_ROWS.forEach((row, i) => {
+    const y = 52 + i * rowH;
+    ui.settingsPanel.addSubview_(settingLabel(row.title, [16, y + 8, 118, 28], 15, 0));
+    ui.settingsPanel.addSubview_(settingLabel(settingValue(row), [134, y + 8, 54, 28], 15, 1));
+    if (row.kind === "num") {
+      ui.settingsPanel.addSubview_(settingButton("-", [192, y + 6, 36, 32], "fp-set-" + i + "-minus"));
+      ui.settingsPanel.addSubview_(settingButton("+", [234, y + 6, 36, 32], "fp-set-" + i + "-plus"));
+    } else if (row.kind === "toggle") {
+      ui.settingsPanel.addSubview_(settingButton("切换", [192, y + 6, 78, 32], "fp-set-" + i + "-toggle"));
+    } else {
+      ui.settingsPanel.addSubview_(settingButton("清空", [192, y + 6, 78, 32], "fp-set-" + i + "-clear"));
+    }
+  });
+  ui.settingsPanel.setTransform_([1, 0, 0, 1, 0, 0]);
+  ui.settingsPanel.setFrame_([Math.max(8, sw - 64 - 8 - w - 12), Math.round((sh - h) / 2), w, h]);
+  ui.window.bringSubviewToFront_(ui.settingsPanel);
+  ui.settingsPanel.setHidden_(false);
+  ui.window.setHidden_(false);
+  settingsShown = true;
+  log("FlankPane: settings panel shown (sidebar gear)");
+}
+function hideSettingsPanel() {
+  settingsShown = false;
+  if (ui && ui.settingsPanel) ui.settingsPanel.setHidden_(true);
+}
 function hideSidebar() {
+  hideSettingsPanel();
   if (sidebarShown) log("FlankPane: sidebar hidden (tap outside / parked)");
   sidebarToken++; sidebarShown = false;
   if (!ui) return;
@@ -1159,7 +1272,7 @@ function showSidebar() {
   if (!build()) return;
   const bids = sidebarApps();
   if (!bids.length) { log("FlankPane: sidebar empty; open an app by long-press first"); return; }
-  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 4;
+  const [sw, sh] = screenSize(), w = 64, h = bids.length * 60 + 64; // + gear row
   const opacity = Math.min(1, Math.max(0.2, Number(pref("sidebarOpacity")) || 0.4));
   each(ui.sidebar.subviews(), sub => sub.removeFromSuperview());
   sidebarBids = bids; sidebarRows = []; sidebarRowFrames = [];
@@ -1215,6 +1328,22 @@ function showSidebar() {
     const hold = gesture("UILongPressGestureRecognizer", "fp-pin-" + i, row);
     quiet(() => hold.setMinimumPressDuration_(0.45));
   });
+  // Gear row at rail bottom: opens the in-sidebar settings panel.
+  const gear = cls("UIView").alloc().initWithFrame_([10, 10 + bids.length * 60, 44, 44]);
+  gear.setBackgroundColor_(color("systemGrayColor").colorWithAlphaComponent_(0.35));
+  gear.layer().setCornerRadius_(22);
+  gear.setClipsToBounds_(true);
+  const gearImg = quiet(() => cls("UIImage").call("systemImageNamed:", "gearshape.fill"));
+  if (gearImg) {
+    const gi = cls("UIImageView").alloc().initWithFrame_([10, 10, 24, 24]);
+    gi.setImage_(gearImg);
+    quiet(() => gi.setTintColor_(color("labelColor")));
+    gi.setContentMode_(1);
+    gi.setUserInteractionEnabled_(false);
+    gear.addSubview_(gi);
+  } else gear.addSubview_(settingLabel("设置", [2, 12, 40, 20], 13, 1));
+  ui.sidebar.addSubview_(gear);
+  gesture("UITapGestureRecognizer", "fp-settings", gear);
   // Frame is only well-defined with an identity transform (UIKit docs);
   // reset any tucked tx left by a previous hide before positioning, so
   // the rail's final x is exactly sw - 64 - 8 (native 8pt from edge).
@@ -1421,6 +1550,12 @@ function gestured(name, g) {
   if (name === "fp-notif-pull") onNotifPull(g);
   else if (name === "fp-notif-tap") onNotifTap();
   else if (name === "fp-backdrop") hideSidebar();
+  else if (name === "fp-settings") { if (settingsShown) hideSettingsPanel(); else showSettingsPanel(); }
+  else if (name === "fp-set-close") hideSettingsPanel();
+  else if (name.indexOf("fp-set-") === 0) {
+    const parts = name.slice(7).split("-");
+    adjustSetting(Number(parts[0]), parts[1]);
+  }
   else if (name === "fp-area-top" || name === "fp-area-bottom") {
     if (Date.now() < notifSuppressAreaUntil)
       log("FlankPane: area tap suppressed after notification pull");
