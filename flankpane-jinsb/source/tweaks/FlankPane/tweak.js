@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.3.2) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.3.3) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -13,14 +13,16 @@
 //   * hosting via FBScene uiPresentationManager presenter (activate/presentationView,
 //     deactivate/invalidate on close), scene found by identifier or external handles;
 //   * keyboard via SBKeyboardFocusTarget + keyboardFocusController defer lock,
-//     invalidated on close (never lock to a null target — that ends SpringBoard);
+//     invalidated on close (never lock to a null target — that ends SpringBoard),
+//     and the keyboard window's layer is scaled/translated by never-ending
+//     CABasicAnimations so the keyboard sits inside the pane, flush with its bottom;
 //   * one SBFTouchPassThroughWindow at level 1999 holds trigger, sidebar and pane.
 // No valueForKey: probing, no global touch hooks, no fake handler objects.
 //
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.3.2";
+const VERSION = "0.3.3";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const BAR = 36;                       // title bar height
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
@@ -33,6 +35,7 @@ let openBid = null, minimizedBid = null, frontApp = null;
 let frame = null;                     // [x, y, w, h] of the pane
 let drag = null;                      // { kind, f } while a pan is in flight
 let openId = 0, made = 0, keyTop = null;
+let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signature
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
 function quiet(fn) { try { return fn(); } catch (e) { return null; } }
@@ -63,14 +66,26 @@ function appName(bid) {
 }
 
 // ---- geometry memory (RememberWindowGeometry, per bundle) ----
+function aspectRatio() {              // content height / width for the chosen aspect
+  const ratios = { "16:9": 9 / 16, "9:16": 16 / 9, "4:3": 3 / 4, "3:4": 4 / 3, "1:1": 1 };
+  const [sw, sh] = screenSize();
+  return ratios[String(pref("aspect") || "9:16")] || sh / sw;
+}
+// Width is authoritative: height is always w * ratio + BAR, never truncated, so the
+// canvas keeps the chosen aspect exactly. Oversize shrinks proportionally.
+function frameForWidth(x, y, w) {
+  const [sw, sh] = screenSize(), ratio = aspectRatio();
+  w = Math.min(Math.max(Math.round(w), 160), sw, Math.round((sh - BAR) / ratio));
+  const h = Math.round(w * ratio) + BAR;
+  return [Math.round(Math.min(Math.max(x, 0), sw - w)),
+          Math.round(Math.min(Math.max(y, 0), sh - h)), w, h];
+}
 function storedFrame(bid) {
   if (pref("remember") === false) return null;
   const all = safe("geometry read", () => JSON.parse(String(pref("geometry") || "{}")));
   const f = all && all[bid];
   if (!Array.isArray(f) || f.length !== 4 || f.some(n => !isFinite(n))) return null;
-  const [sw, sh] = screenSize();
-  const w = Math.min(Math.max(f[2], 200), sw), h = Math.min(Math.max(f[3], 240), sh);
-  return [Math.min(Math.max(f[0], -w + 60), sw - 60), Math.min(Math.max(f[1], 0), sh - BAR), w, h];
+  return frameForWidth(f[0], f[1], f[2]);   // old free-resized frames get re-ratioed
 }
 function saveFrame() {
   if (!openBid || !frame || pref("remember") === false) return;
@@ -81,13 +96,13 @@ function saveFrame() {
   });
 }
 function defaultFrame() {
-  const [sw, sh] = screenSize();
+  const [sw, sh] = screenSize(), ratio = aspectRatio();
   const pct = Math.min(98, Math.max(40, Number(pref("width")) || 92)) / 100;
-  const w = Math.round(sw * pct);
-  const ratios = { "16:9": 9 / 16, "9:16": 16 / 9, "4:3": 3 / 4, "3:4": 4 / 3, "1:1": 1 };
-  const ratio = ratios[String(pref("aspect") || "9:16")];
-  const h = Math.round(w * (ratio || sh / sw)) + BAR;
-  return [Math.round((sw - w) / 2), Math.round(sh * 0.16), w, Math.min(h, Math.round(sh * 0.86))];
+  // Width setting is a cap: the height budget caps it too, ratio stays exact.
+  const w = Math.min(sw * pct, (sh * 0.86 - BAR) / ratio);
+  const f = frameForWidth((sw - w) / 2, sh * 0.16, w);
+  f[1] = Math.round(Math.min(sh * 0.16, sh - f[3]));
+  return f;
 }
 
 // ---- scene, hosting, keyboard (PullOver-proved routes) ----
@@ -136,6 +151,54 @@ function setForeground(scene, value) {
     scene.call("updateSettings:withTransitionContext:", settings, null);
   });
 }
+function keyboardWindow() {
+  const focus = quiet(() => app().keyboardFocusController());
+  const input = focus && has(focus, "inputUISceneController") &&
+                quiet(() => focus.inputUISceneController());
+  return input ? quiet(() => input.hostingWindow()) : null;
+}
+// Scale the keyboard window's layer into the pane: same width as the pane, centred
+// on it, bottom flush with the pane bottom. Never-ending animations, so the window
+// itself is untouched and the fit can simply be removed again.
+const KEY_PATHS = ["transform.scale", "transform.translation.x", "transform.translation.y"];
+function fitKeyboard(win) {
+  if (!hosted || minimizedBid || !frame) return;
+  win = win || keyboardWindow();
+  if (!win) return;                   // created on first use; didPresentScene refits
+  const [sw, sh] = screenSize();
+  let wf = quiet(() => win.frame());
+  if (!Array.isArray(wf) || !(wf[2] > 0) || !(wf[3] > 0)) wf = [0, 0, sw, sh];
+  const k = frame[2] / wf[2];
+  const tx = (frame[0] + frame[2] / 2) - (wf[0] + wf[2] / 2);
+  const ty = (frame[1] + frame[3]) - (wf[1] + wf[3] / 2) - wf[3] * k / 2;
+  const layer = quiet(() => win.layer());
+  if (!layer) return;
+  const sig = [k, tx, ty].map(n => n.toFixed(2)).join("/");
+  if (layer === keysLayer && sig === keysFit) return;   // keep-alive reasserts quietly
+  keysFit = sig;
+  const values = [k, tx, ty];
+  KEY_PATHS.forEach((path, i) => {
+    const a = cls("CABasicAnimation").call("animationWithKeyPath:", path);
+    a.call("setFromValue:", values[i]);
+    a.call("setToValue:", values[i]);
+    a.call("setDuration:", 1e9);
+    a.call("setRemovedOnCompletion:", false);
+    layer.call("addAnimation:forKey:", a, "flankpane." + path);
+  });
+  if (keysLayer !== layer && typeof whenGone === "function")
+    whenGone(layer, "removeAllAnimations", 0);
+  keysLayer = layer;
+  log("FlankPane: keyboard fitted scale", k.toFixed(3),
+      "tx", Math.round(tx), "ty", Math.round(ty),
+      "pane", frame.map(n => Math.round(n)).join(","));
+}
+function unfitKeyboard() {
+  if (!keysLayer) return;
+  const layer = keysLayer; keysLayer = null; keysFit = "";
+  KEY_PATHS.forEach(path => safe("keyboard unfit",
+    () => layer.call("removeAnimationForKey:", "flankpane." + path)));
+  log("FlankPane: keyboard unfitted");
+}
 function lockKeyboard() {
   if (!hosted || hosted.keyboard) return;
   const target = focusTarget(hosted.scene);
@@ -150,9 +213,12 @@ function lockKeyboard() {
     hosted.keyboard = lock;
     if (typeof whenGone === "function") whenGone(lock, "invalidate", 0);
     log("FlankPane: keyboard locked to", hosted.bid);
+    fitKeyboard();
+    after(1, () => { if (hosted && hosted.keyboard && !minimizedBid) fitKeyboard(); });
   }
 }
 function endKeyboard() {
+  unfitKeyboard();                    // full size again before the lock goes away
   if (!hosted || !hosted.keyboard) return;
   safe("keyboard unlock", () => hosted.keyboard.invalidate());
   hosted.keyboard = null;
@@ -320,8 +386,7 @@ function layoutTrigger() {
 function layout() {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
-  const shownY = keyTop !== null && !minimizedBid ? Math.max(0, Math.min(y, keyTop - h)) : y;
-  ui.pane.setFrame_([x, shownY, w, h]);
+  ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
   ui.bar.setFrame_([0, 0, w, BAR]);
   ui.title.setFrame_([12, 0, Math.max(40, w - 96), BAR]);
   ui.minBtn.setFrame_([w - 80, 3, 36, 30]);
@@ -480,16 +545,19 @@ function onPan(g, kind) {
   if (kind === "fp-move") {
     frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
              Math.min(Math.max(f[1] + t[1], 0), sh - BAR), f[2], f[3]];
-  } else {
-    frame = [f[0], f[1],
-             Math.round(Math.min(Math.max(f[2] + t[0], 200), sw)),
-             Math.round(Math.min(Math.max(f[3] + t[1], 240), sh))];
+  } else {                            // resize keeps the aspect: dominant axis wins
+    const ratio = aspectRatio();
+    const dw = Math.abs(t[0]) >= Math.abs(t[1]) / ratio ? t[0] : t[1] / ratio;
+    const maxW = Math.min(sw - f[0], (sh - f[1] - BAR) / ratio);
+    const w = Math.round(Math.min(Math.max(f[2] + dw, Math.min(160, maxW)), maxW));
+    frame = [f[0], f[1], w, Math.round(w * ratio) + BAR];
   }
   layout();
   if (state >= 3) {
     drag = null;
     saveFrame();
     if (hosted) setForeground(hosted.scene, true);   // scene frame follows new ratio
+    fitKeyboard();                                   // pane moved/resized under it
   }
 }
 function gestured(name, g) {
@@ -512,7 +580,7 @@ hook(TARGET, ACTION, (self, orig, recognizer) => {
 if (typeof every === "function") every(3, () => {
   if (!hosted || minimizedBid) return;
   setForeground(hosted.scene, true);
-  if (!hosted.keyboard) lockKeyboard();
+  if (!hosted.keyboard) lockKeyboard(); else fitKeyboard();
 });
 // Going home backgrounds every app, the hosted one too: re-foreground after.
 hook("SpringBoard", "frontDisplayDidChange:", (self, orig, display) => {
@@ -526,22 +594,29 @@ hook("SBApplication", "_didExitWithContext:", (self, orig) => {
   orig();
   if (hosted && quiet(() => self.bundleIdentifier()) === hosted.bid) closePane();
 });
-// Keyboard frame: lift the pane so its bottom clears the keyboard where it can.
+// Keyboard up: fit it into the pane. Down: unfit once it has slid away.
 hook("_UIKeyboardArbiterClientInputDestination",
      "_didHandleKeyboardClientChange:shouldConsiderSnapshottingKeyboard:isLocalEvent:",
      (self, orig, info) => {
        const handled = orig();
        try {
          if (info && hosted) {
-           const [sw, sh] = screenSize();
            const f = info.keyboardPosition();
-           const up = !!info.keyboardOnScreen() && !info.isFloating() &&
-                      f && f[2] >= sw - 1 && f[3] > 100 && f[3] < sh - 100;
-           keyTop = up ? sh - f[3] : null;
-           layout();
+           const up = !!info.keyboardOnScreen() && !info.isFloating() && f && f[3] > 100;
+           keyTop = up ? f[1] : null;
+           if (up) fitKeyboard();
+           else after(0.4, () => { if (keyTop === null && !hosted) unfitKeyboard(); });
          }
        } catch (e) { log("FlankPane keyboard frame:", String(e)); }
        return handled;
+     });
+// The keyboard window may not exist when the lock is taken; fit it as it presents.
+hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
+     (self, orig, presenter, scene) => {
+       orig();
+       if (!hosted || minimizedBid) return;
+       fitKeyboard(presenter && has(presenter, "hostingWindowForScene:")
+         ? quiet(() => presenter.call("hostingWindowForScene:", scene)) : null);
      });
 
 // ---- long-press an icon -> 用浮窗打开 ----
