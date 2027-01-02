@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.4.7) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.4.8) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -24,13 +24,12 @@
 // Not done in JS: notification banner pull-down (banners stay native), camera handoff
 // (mediaserverd), Crane containers, true multi-window (single pane + minimize-switch).
 
-const VERSION = "0.4.7";
+const VERSION = "0.4.8";
 const TYPE = "com.yanchu.flankpane.openwindow";
-const PILL_W = 64, PILL_H = 22, BTN = 34;   // floating pill + its round buttons
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
 let enabled = true;
-let ui = null;                        // { window, scene, target, trigger, sidebar, pane, pill, grip }
+let ui = null;                        // { window, scene, target, trigger, sidebar, pane, edges, corners }
 let sidebarBids = [], sidebarShown = false, sidebarToken = 0;
 let hosted = null;                    // { bid, scene, presenter, view, forward, keyboard }
 let openBid = null, minimizedBid = null, frontApp = null;
@@ -40,7 +39,6 @@ let openId = 0, made = 0, keyTop = null;
 let keysLayer = null, keysFit = "";    // keyboard window layer + last fit signature
 let updatingSettings = false;          // our own updateSettings, not the system's
 let reassertToken = 0;                 // debounce for scene-settings reasserts
-let pillOpen = false, pillToken = 0;   // pill buttons expanded + auto-collapse token
 let sidebarRows = [], sidebarRowFrames = [], triggerDrag = null;  // native rail drag-select
 let paneAnimToken = 0;                 // appearance/minimize animation generation
 let keyFrameH = 0, keyEstimated = false, lastShift = -1;  // keyboard height (screen pt), 0 = down
@@ -201,8 +199,7 @@ function reassert(reason, quietLog) {
     if (hosted.view) {
       if (!quiet(() => hosted.view.superview())) {
         log("FlankPane: reassert (" + reason + "): presentation view detached, re-attaching");
-        ui.pane.insertSubview_belowSubview_(hosted.view, ui.pill);
-        raiseChrome();
+        ui.pane.addSubview_(hosted.view);
       }
       if (quiet(() => hosted.scene.contentState()) === 2 &&
           Number(quiet(() => hosted.view.alpha())) < 1)
@@ -307,8 +304,7 @@ function host(bid, scene) {
     view.call("setCurrentPresentationContext:", context);
   }
   view.call("setAlpha:", 0);
-  ui.pane.insertSubview_belowSubview_(view, ui.pill);
-  raiseChrome();
+  ui.pane.addSubview_(view);
   layout();
   const h = hosted;
   after(0.08, () => reveal(h, 0.08));
@@ -419,7 +415,7 @@ function build() {
   win.setBackgroundColor_(color("clearColor"));
   if (typeof whenGone === "function") whenGone(win, "setHidden:", 1);
 
-  // Pane: content fills the whole ratio; floating pill on top, resize grip.
+  // Pane: content fills the whole ratio; no title bar (native).
   const radius = Math.min(60, Math.max(0, Number(pref("cornerRadius")) || 32));
   ui.pane = cls("UIView").alloc().initWithFrame_([0, 0, 300, 400]);
   ui.pane.setBackgroundColor_(color("systemBackgroundColor"));
@@ -431,21 +427,8 @@ function build() {
   ui.pane.setHidden_(true);
   win.addSubview_(ui.pane);
 
-  // Floating pill: drag to move, tap to expand minimize/close buttons.
-  ui.pill = cls("UIView").alloc().initWithFrame_([118, 8, PILL_W, PILL_H]);
-  ui.pill.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.35));
-  ui.pill.layer().setCornerRadius_(PILL_H / 2);
-  ui.pill.setClipsToBounds_(true);
-  const pillLine = cls("UIView").alloc().initWithFrame_([(PILL_W - 28) / 2, (PILL_H - 4) / 2, 28, 4]);
-  pillLine.setBackgroundColor_(color("whiteColor").colorWithAlphaComponent_(0.85));
-  pillLine.layer().setCornerRadius_(2);
-  pillLine.setUserInteractionEnabled_(false);
-  ui.pill.addSubview_(pillLine);
-  ui.pane.addSubview_(ui.pill);
-  gesture("UITapGestureRecognizer", "fp-pill", ui.pill);
-  gesture("UIPanGestureRecognizer", "fp-move", ui.pill);
-  ui.minBtn = pillButton("—", "fp-min");
-  ui.closeBtn = pillButton("✕", "fp-close");
+  // No bar/buttons on the pane (native): ops are the four-edge gestures
+  // below; tap top/left returns to fullscreen (= closes the pane).
 
   // Native four-edge areas (FPHost viewDidLoad + FPHostGestureAreas359):
   // invisible 16pt bands centred on each border -- tap top/left = return to
@@ -489,8 +472,9 @@ function build() {
   win.addSubview_(ui.sidebar);
 
   ui.trigger = cls("UIView").alloc().initWithFrame_([0, 0, 26, 76]);
-  ui.trigger.setBackgroundColor_(color("secondaryLabelColor").colorWithAlphaComponent_(0.35));
-  ui.trigger.layer().setCornerRadius_(6);
+  // Native FPEdgeHandle: clear normally; DebugTriggerArea pref paints it
+  // systemBlue 0.42 with a 1pt border. Gesture works either way.
+  paintTrigger();
   ui.trigger.setClipsToBounds_(true);
   win.addSubview_(ui.trigger);
   gesture("UITapGestureRecognizer", "fp-trigger", ui.trigger);
@@ -501,42 +485,19 @@ function build() {
   log("FlankPane: window built", sw + "x" + sh);
   return true;
 }
-function pillButton(text, name) {
-  const b = cls("UIView").alloc().initWithFrame_([0, 2, BTN, BTN]);
-  b.setBackgroundColor_(color("blackColor").colorWithAlphaComponent_(0.45));
-  b.layer().setCornerRadius_(BTN / 2);
-  b.setClipsToBounds_(true);
-  const label = cls("UILabel").alloc().initWithFrame_([0, 0, BTN, BTN]);
-  label.setText_(text);
-  label.setTextAlignment_(1);
-  label.setTextColor_(color("whiteColor"));
-  label.setUserInteractionEnabled_(false);
-  b.addSubview_(label);
-  b.setHidden_(true);
-  ui.pane.addSubview_(b);
-  gesture("UITapGestureRecognizer", name, b);
-  return b;
-}
 function setChromeVisible(v) {
   if (!ui || !ui.edges) return;
   Object.keys(ui.edges).forEach(k => ui.edges[k].setHidden_(!v));
   ui.corners.forEach(c => c.setHidden_(!v));
   ui.areaBottom.setHidden_(!v);
 }
-function raiseChrome() {
-  if (!ui) return;
-  ui.pane.bringSubviewToFront_(ui.minBtn);
-  ui.pane.bringSubviewToFront_(ui.closeBtn);
-  ui.pane.bringSubviewToFront_(ui.pill);
-}
-function setPillButtons(open) {
-  pillOpen = !!open;
-  const token = ++pillToken;
-  if (ui) { ui.minBtn.setHidden_(!pillOpen); ui.closeBtn.setHidden_(!pillOpen); }
-  if (pillOpen) {
-    log("FlankPane: pill buttons shown");
-    after(3, () => { if (token === pillToken && pillOpen) setPillButtons(false); });
-  }
+function paintTrigger() {
+  if (!ui || !ui.trigger) return;
+  const debug = pref("debugTriggerArea") === true;
+  ui.trigger.setBackgroundColor_(debug
+    ? color("systemBlueColor").colorWithAlphaComponent_(0.42) : color("clearColor"));
+  quiet(() => ui.trigger.layer().setBorderWidth_(debug ? 1 : 0));
+  quiet(() => ui.trigger.layer().call("setBorderColor:", color("systemBlueColor").CGColor()));
 }
 function layoutTrigger() {
   if (!ui) return;
@@ -547,14 +508,12 @@ function layoutTrigger() {
     ? Math.round(sh * 0.5 - len / 2) : sh - len - 110;
   ui.trigger.setFrame_([sw - thick - 14, y, thick + 14, len]);
   ui.trigger.setHidden_(pref("trigger") === false);
+  paintTrigger();
 }
 function layout() {
   if (!ui || !frame) return;
   const [x, y, w, h] = frame, [sw] = screenSize();
   ui.pane.setFrame_([x, y, w, h]);   // keyboard is fitted into the pane, no lift
-  ui.pill.setFrame_([(w - PILL_W) / 2, 8, PILL_W, PILL_H]);
-  ui.minBtn.setFrame_([w / 2 - PILL_W / 2 - 6 - BTN, 2, BTN, BTN]);
-  ui.closeBtn.setFrame_([w / 2 + PILL_W / 2 + 6, 2, BTN, BTN]);
   if (ui.edges) {                     // 16pt bands centred on each border
     const t = 16;
     ui.edges.top.setFrame_([x, y - t / 2, w, t]);
@@ -721,7 +680,6 @@ function openPane(bid) {
     recents.unshift(bid);
     if (typeof setPref === "function") setPref("recents", recents.slice(0, 8).join(","));
   });
-  setPillButtons(false);
   layout();
   ui.pane.setHidden_(false);
   setChromeVisible(true);
@@ -735,7 +693,6 @@ function openPane(bid) {
 }
 function minimizePane() {
   if (!openBid || minimizedBid || !ui) return;
-  setPillButtons(false);
   keyFrameH = 0;
   if (hosted) setForeground(hosted.scene, true, true);
   saveFrame();
@@ -760,7 +717,6 @@ function restorePane() {
   log("FlankPane: restored", openBid);
 }
 function closePane() {
-  setPillButtons(false);
   openId++;
   saveFrame();
   inTurn(unhost);
@@ -803,7 +759,6 @@ function onPan(g, kind) {
   if (state === 1) {
     drag = { kind, f: frame.slice(),
              start: quiet(() => g.locationInView_(ui.window)) || null };
-    if (pillOpen) setPillButtons(false);
     return;
   }
   if (!drag || drag.kind !== kind) return;
@@ -814,7 +769,7 @@ function onPan(g, kind) {
     t = (loc && drag.start) ? [loc[0] - drag.start[0], loc[1] - drag.start[1]] : [0, 0];
   }
   if (!t) t = [0, 0];
-  if (kind === "fp-move" || kind === "fp-area-move" ||
+  if (kind === "fp-area-move" ||
       (isHold && kind.indexOf("fp-edge-") === 0)) {
     frame = [Math.min(Math.max(f[0] + t[0], -f[2] + 60), sw - 60),
              Math.min(Math.max(f[1] + t[1], 0), sh - 40), f[2], f[3]];
@@ -845,11 +800,8 @@ function onPan(g, kind) {
   }
 }
 function gestured(name, g) {
-  if (name === "fp-pill") setPillButtons(!pillOpen);
-  else if (name === "fp-trigger") toggleSidebar();
+  if (name === "fp-trigger") toggleSidebar();
   else if (name === "fp-backdrop") hideSidebar();
-  else if (name === "fp-close") closePane();
-  else if (name === "fp-min") minimizePane();
   else if (name === "fp-edge-top" || name === "fp-edge-left") closePane();  // fullscreen
   else if (name === "fp-edge-bottom" || name === "fp-edge-right" ||
            name === "fp-area-bottom" || name === "fp-corner-2" ||
