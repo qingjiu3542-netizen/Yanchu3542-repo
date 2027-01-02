@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "1.3.6";
+const VERSION = "1.3.7";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 // Resident-only APIs (jinsb resident.js / ClipLog stay.js): newClass, onPost
@@ -2051,6 +2051,7 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
        // still follows PullOver's present-first order.
        let preSwitched = false;
        try {
+         if (hosted) keyDownToken++; // a (re)presented keyboard scene cancels any pending down
          if (hosted && lastKeyUp !== true) {
            log("FlankPane: keyboard present without switcher up -> avoid (estimated)");
            keyboardAt("present", true, null);
@@ -2082,16 +2083,34 @@ hook("SBInputUISceneController", "scenePresenter:didPresentScene:",
 
 // Independent keyboard scene dismissal: the down signal present-only
 // apps actually produce. Hook variants guarded -- missing ones are
-// skipped by jinsb, present ones restore 9:16 immediately.
+// skipped by jinsb. NOT immediate (v1.3.7, device log 768BC9D1): every
+// typing cycle ran up -> four zero-frame downs -> willDismiss -> back
+// to 9:16 -> up again. The keyboard scene is torn down and recreated
+// (layout switch / re-present), so willDismiss alone is not a real
+// dismissal. Pend the restore 0.9s; any up or didPresent in between
+// cancels it (keyDownToken) and the full-screen shape never leaves.
+// A real dismissal has no re-present, the exact window is gone, and
+// the delayed confirm restores 9:16. Real switcher/arbiter downs
+// (non-zero frame) still restore immediately in keyboardAt.
 for (const sel of ["scenePresenter:didDismissScene:",
                    "scenePresenter:willDismissScene:",
                    "scenePresenter:didDismissSceneWithTransitionContext:"]) {
   hook("SBInputUISceneController", sel, (self, orig, presenter, scene) => {
     try {
       if (hosted && lastKeyUp === true) {
-        log("FlankPane: keyboard scene dismissed (" + sel + ") -> restore 9:16");
-        const [sw2, sh2] = screenSize();
-        keyboardAt("dismiss", false, [0, sh2, sw2, 0]);
+        const token = ++keyDownToken;
+        log("FlankPane: keyboard scene dismissed (" + sel +
+            ") pending re-present check");
+        after(0.9, () => {
+          if (token !== keyDownToken || !hosted || lastKeyUp !== true) return;
+          if (exactKeyboardVisible() === true) {
+            log("FlankPane: keyboard dismiss but exact window visible, keeping typing shape");
+            return;
+          }
+          log("FlankPane: keyboard dismiss confirmed -> restore 9:16");
+          const [sw2, sh2] = screenSize();
+          keyboardAt("dismiss", false, [0, sh2, sw2, 0]);
+        });
       }
     } catch (e) { log("FlankPane keyboard dismiss:", String(e)); }
     orig(presenter, scene);
