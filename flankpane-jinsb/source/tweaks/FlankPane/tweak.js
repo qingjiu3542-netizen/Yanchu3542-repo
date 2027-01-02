@@ -1,4 +1,4 @@
-// FlankPane for jinsb (source tweak, v0.7.4) — floating app window on iOS 27, no jailbreak.
+// FlankPane for jinsb (source tweak, v0.7.6) — floating app window on iOS 27, no jailbreak.
 // A JavaScript reimplementation of Perez's FlankPane 432 (iOS 16 RootHide), following the
 // native behaviour and defaults: right-edge trigger strip (76 x 12) swipes out a sidebar
 // (opacity 0.4, up to 8 rows) of pinned/recent/running apps; 9:16 portrait pane; the scene
@@ -40,7 +40,7 @@
 // Not done in JS: camera handoff (mediaserverd), Crane containers, true
 // multi-window (single pane + minimize-switch).
 
-const VERSION = "0.7.5";
+const VERSION = "0.7.6";
 const TYPE = "com.yanchu.flankpane.openwindow";
 const TARGET = "SBCaptureHardwareButton", ACTION = "_captureButtonGestureRecognizerAction:";
 
@@ -66,7 +66,8 @@ let keyboardVisualGeneration = 0;     // native keyboardVisualGeneration: stale
                                       // settle timers cannot restart/snap a
                                       // newer transition (same-sig guard failed)
 let keyboardShowPending = false, keyboardHidePending = false; // native pending flags
-let notifBanner = null;               // { bid, destination, presentable } while a banner is up
+let notifBanner = null;               // { bid, destination, presentable, payload } while a banner is up
+let pendingNotifResponse = null;      // { bid, context, url } to deliver once hosted
 let notifCaptureToken = 0, notifCaptureShown = false; // strip generation/state
 
 function safe(what, fn) { try { return fn(); } catch (e) { log("FlankPane", what + ":", String(e)); return null; } }
@@ -399,6 +400,9 @@ function host(bid, scene) {
   log("FlankPane: hosted", bid, "via presenter");
   const hh = hosted;
   after(0.3, () => { if (hosted === hh) reassert("open"); });
+  if (pendingNotifResponse && pendingNotifResponse.bid === bid)
+    after(0.35, () => { try { submitNotifResponse(); }
+                        catch (e) { log("FlankPane notif submit:", String(e)); } });
   return true;
 }
 function reveal(h, waited) {          // black until first frame; contentState 2 = ready
@@ -1034,13 +1038,16 @@ hook("FBScene", "updateSettings:withTransitionContext:completion:",
 // commit dismiss the banner and openPane(bid). Every step is guarded: if
 // the bundle id or view cannot be read, we only log and the banner behaves
 // natively. Never valueForKey:, never lock anything to null.
-function notifBundleId(presentable) {
+function notifRequestOf(presentable) {
   const vc = has(presentable, "notificationViewController")
     ? quiet(() => presentable.notificationViewController()) : null;
-  const req = (vc && has(vc, "notificationRequest")
+  return (vc && has(vc, "notificationRequest")
     ? quiet(() => vc.notificationRequest()) : null) ||
     (has(presentable, "notificationRequest")
     ? quiet(() => presentable.notificationRequest()) : null);
+}
+function notifBundleId(presentable) {
+  const req = notifRequestOf(presentable);
   const section = req && has(req, "sectionIdentifier")
     ? quiet(() => req.sectionIdentifier()) : null;
   const bid = section ? String(section) : "";
@@ -1159,7 +1166,8 @@ function onBannerAppear(destination, presentable) {
   const bid = notifBundleId(presentable);
   if (!bid) { log("FlankPane: notification banner, no bundle id read; leaving native"); return; }
   if (!build()) return;
-  notifBanner = { bid, destination, presentable };
+  notifBanner = { bid, destination, presentable,
+                  payload: captureNotifPayload(presentable, bid) };
   const found = bannerViewOf(destination, presentable);
   log("FlankPane: notification banner", bid,
       found.view ? "(pull down to float; view " + classNameOf(found.view) +
@@ -1181,6 +1189,104 @@ function onBannerAppear(destination, presentable) {
   });
 }
 
+// Native carries the message itself, not just the app: it builds a
+// UNNotificationResponse (default action) from the request's original
+// UNNotification (request.userNotification), wraps it in a
+// UISNotificationResponseAction, puts that in a
+// UIApplicationSceneTransitionContext's actions, and force-sends it via
+// scene updateSettings:withTransitionContext: after the pane mounts
+// (FPNotificationResponseConstruction.h + FPSceneSettingsQueue.inc), so
+// the app routes to the exact chat/content like a banner tap. JS mirrors
+// that, guarded at every step; the native handler block is a no-op, so
+// null is passed (script blocks cannot cross into SpringBoard). If the
+// original notification is missing, fall back to a URL found in userInfo.
+function captureNotifPayload(presentable, bid) {
+  const request = notifRequestOf(presentable);
+  const original = request && has(request, "userNotification")
+    ? quiet(() => request.userNotification()) : null;
+  const content = original && has(original, "request")
+    ? quiet(() => { const r = original.request();
+                    return r && has(r, "content") ? r.content() : null; }) : null;
+  const info = (content && has(content, "userInfo")
+    ? quiet(() => content.userInfo()) : null) ||
+    (request && has(request, "userInfo") ? quiet(() => request.userInfo()) : null);
+  let keys = [], url = null;
+  const allKeys = info && has(info, "allKeys") ? quiet(() => info.allKeys()) : null;
+  each(allKeys, k => {
+    keys.push(String(k));
+    if (!url && has(info, "objectForKey:")) {
+      const v = quiet(() => info.objectForKey_(k));
+      const str = v ? String(v) : "";
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(str) && str.length < 2048) url = str;
+    }
+  });
+  const thread = content && has(content, "threadIdentifier")
+    ? quiet(() => content.threadIdentifier()) : null;
+  const payload = { bid, request, original, url };
+  log("FlankPane: notification payload", bid,
+      "original", original ? "yes" : "no",
+      "userInfo keys", keys.length ? keys.slice(0, 8).join(",") : "none",
+      "thread", thread ? String(thread) : "none",
+      "url", url ? "yes" : "no");
+  return payload;
+}
+function buildNotifContext(payload) {
+  if (!payload || !payload.original) {
+    log("FlankPane: notification response not built (no original UNNotification)");
+    return null;
+  }
+  const response = quiet(() => cls("UNNotificationResponse").call(
+    "responseWithNotification:actionIdentifier:", payload.original,
+    "com.apple.UNNotificationDefaultActionIdentifier"));
+  if (!response) { log("FlankPane: notification response not built (response factory failed)"); return null; }
+  const action = quiet(() => cls("UISNotificationResponseAction").alloc()
+    .call("initWithResponse:withHandler:", response, null));
+  if (!action) { log("FlankPane: notification response not built (action init failed)"); return null; }
+  const context = quiet(() => cls("UIApplicationSceneTransitionContext").transitionContext());
+  if (!context || !has(context, "setActions:")) {
+    log("FlankPane: notification response not built (no transition context)"); return null;
+  }
+  const set = quiet(() => cls("NSSet").setWithObject_(action));
+  if (!set || !quiet(() => { context.setActions_(set); return true; })) {
+    log("FlankPane: notification response not built (setActions failed)"); return null;
+  }
+  log("FlankPane: notification response context built for", payload.bid,
+      "(default action, carries original notification)");
+  return context;
+}
+function submitNotifResponse() {
+  const pending = pendingNotifResponse;
+  if (!pending) return;
+  if (!hosted || hosted.bid !== pending.bid) {
+    log("FlankPane: notification response not submitted (pane not hosting",
+        pending.bid + ")"); return;
+  }
+  pendingNotifResponse = null;
+  if (pending.context) {
+    const ok = quiet(() => {
+      const settings = hosted.scene.settings().mutableCopy();
+      updatingSettings = true;
+      try { hosted.scene.call("updateSettings:withTransitionContext:", settings, pending.context); }
+      finally { updatingSettings = false; }
+      return true;
+    });
+    log("FlankPane: notification response", ok ? "submitted to" : "submit failed for",
+        pending.bid, "(app should route to the notified chat/content)");
+    if (ok) return;
+  }
+  if (pending.url) {
+    const ok = quiet(() => {
+      const u = cls("NSURL").URLWithString_(pending.url);
+      if (!u) return false;
+      app().call("openURL:options:completionHandler:", u, null, null);
+      return true;
+    });
+    log("FlankPane: notification url fallback", ok ? "opened for" : "failed for", pending.bid);
+  } else {
+    log("FlankPane: notification message not carried for", pending.bid,
+        "(no response context, no url; app only)");
+  }
+}
 // Native FPNotificationFloat dismiss: receiver is the banner's parent
 // controller (owner of topPresentables, FPNCTop), NOT necessarily the
 // SBNotificationBannerDestination from the appear hook, and animated is
@@ -1276,14 +1382,20 @@ function onNotifPull(g) {
 function commitNotifPull(x, y) {
   if (!notifBanner) return;
   const bid = notifBanner.bid, destination = notifBanner.destination,
-        presentable = notifBanner.presentable;
+        presentable = notifBanner.presentable, payload = notifBanner.payload;
   notifBanner = null;
   hideNotifCapture("pull-down commit");
   log("FlankPane: notification pull-down", bid, "dy", Math.round(y), "-- opening pane");
+  // Build the response context BEFORE dismissing (native order), deliver
+  // it once the pane hosts the app (host() schedules submitNotifResponse).
+  pendingNotifResponse = { bid, context: buildNotifContext(payload),
+                           url: payload ? payload.url : null };
   dismissBanner(destination, presentable);
   hideSidebar();
-  after(0.15, () => { try { openPane(bid); }
-                      catch (e) { log("FlankPane notif open:", String(e)); } });
+  after(0.15, () => { try {
+                        if (hosted && hosted.bid === bid) submitNotifResponse();
+                        else openPane(bid);
+                      } catch (e) { log("FlankPane notif open:", String(e)); } });
 }
 hook("SBNotificationBannerDestination", "presentableDidAppearAsBanner:",
      (self, orig, presentable) => {
